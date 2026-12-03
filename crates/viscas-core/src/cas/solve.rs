@@ -657,9 +657,7 @@ fn by_substitution(n: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Option<Vec<Sym>
             if !ctx.complex && !is_real(&tv) {
                 continue;
             }
-            if let Ok(v) = solve_zero(&(&k - &tv), x, ctx, depth + 1) {
-                out.extend(v);
-            }
+            out.extend(solve_zero(&(&k - &tv), x, ctx, depth + 1)?);
         }
         return Ok(Some(out));
     }
@@ -769,11 +767,20 @@ fn isolate(lhs: &Sym, rhs: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Vec<Sym>> 
                     for j in 1..k.abs() {
                         let w = (Sym::int(2 * j) * Sym::pi() * Sym::i() / Sym::int(k.abs())).exp();
                         let r = Sym::pow(rhs.clone(), Sym::rat(1, k)) * w;
-                        if let Ok(v) = isolate(b, &r, x, ctx, depth + 1) {
-                            out.extend(v);
-                        }
+                        out.extend(isolate(b, &r, x, ctx, depth + 1)?);
                     }
                 }
+                return Ok(out);
+            }
+            // b^(p/q) = c with p even and q odd: b = ±c^(q/p) (the real
+            // q-th root of b^p is even in b).
+            if let Some(r) = n.as_rational()
+                && (r.numer() % 2u32).is_zero()
+                && !(r.denom() % 2u32).is_zero()
+            {
+                let root = Sym::pow(rhs.clone(), n.recip());
+                let mut out = next(b, root.clone(), "raise both sides to the inverse power")?;
+                out.extend(next(b, -root, "raise both sides to the inverse power")?);
                 return Ok(out);
             }
             next(
@@ -1118,7 +1125,11 @@ pub fn solve_inequality(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
             continue;
         }
         let (n, d) = numer_denom(&cancel(f));
-        let mut zs = vec![n, d];
+        // Poles removed by `cancel` are still excluded from the domain of
+        // the original expression: the uncancelled denominator's zeros
+        // are critical points too (`holds` rejects them).
+        let d0 = numer_denom(f).1;
+        let mut zs = vec![n, d, d0];
         domain_points(f, x, &mut zs);
         for z in zs {
             if !z.has_var(x) {
@@ -1270,8 +1281,13 @@ fn flip(op: CmpOp) -> CmpOp {
 
 // ----- systems -----------------------------------------------------------------------
 
-/// One solution of a system: `(variable, value)` pairs.
+/// One solution of a system: `(variable, value)` pairs. A pair whose
+/// name is [`ASSUME`] is a condition (`a − 1 ≠ 0`) under which the
+/// solution holds (symbolic pivots of a parametric linear system).
 pub type Assignment = Vec<(String, Sym)>;
+
+/// Name of the condition entries of an [`Assignment`].
+pub const ASSUME: &str = "_assuming";
 
 /// Solves a system of equations for `vars`. Returns every solution found
 /// (an empty list if there is none). Underdetermined linear systems give
@@ -1382,6 +1398,7 @@ fn linear_system(fs: &[Sym], vars: &[String]) -> R<Option<Vec<Assignment>>> {
         };
         rows.swap(r, p);
         let pv = rows[r][col].clone();
+
         rows[r] = rows[r].iter().map(|v| cancel(&(v / &pv))).collect();
         for i in 0..rows.len() {
             if i != r && !rows[i][col].is_exact_zero() {
@@ -1423,6 +1440,29 @@ fn linear_system(fs: &[Sym], vars: &[String]) -> R<Option<Vec<Assignment>>> {
         sol.push((vars[col].clone(), tidy(&cancel(&v))));
     }
     sol.sort_by_key(|(v, _)| vars.iter().position(|w| w == v));
+    // Symbolic pivots were assumed nonzero: the solution holds where its
+    // denominators do not vanish (`a x + y = 1, x − y = 0` needs a ≠ −1).
+    let mut assumptions: Vec<Sym> = Vec::new();
+    for (_, v) in &sol {
+        let d = numer_denom(v).1;
+        if d.is_constant() {
+            continue;
+        }
+        for f in factor(&d).factors() {
+            let (b, _) = f.base_exp();
+            if b.is_constant() {
+                continue;
+            }
+            let c = Sym::rel(vec![b, Sym::zero()], vec![CmpOp::Ne]);
+            if !assumptions.contains(&c) {
+                assumptions.push(c);
+            }
+        }
+    }
+    for c in assumptions {
+        record("assume the pivot is nonzero", || (c.clone(), c.clone()));
+        sol.push((ASSUME.to_string(), c));
+    }
     Ok(Some(vec![sol]))
 }
 
@@ -1468,9 +1508,10 @@ fn system_rec(fs: Vec<Sym>, vars: Vec<String>, ctx: &Ctx, depth: u32) -> R<Vec<A
         if present.len() == 1 {
             let v = present[0].clone();
             let vals = solve_zero(e, &v, ctx, 0)?;
+            // Periodic families (`sin x = 0 ⇒ x = kπ`) are kept as
+            // parametric solutions in the integer `k`.
             let vals: Vec<Sym> = vals
                 .into_iter()
-                .filter(|s| !s.has_var(&ctx.param))
                 .filter(|s| ctx.complex || is_real(s))
                 .collect();
             return substitute_and_recurse(&eqs, i, &v, &vals, &vars, ctx, depth);
@@ -1507,13 +1548,13 @@ fn system_rec(fs: Vec<Sym>, vars: Vec<String>, ctx: &Ctx, depth: u32) -> R<Vec<A
                 }
                 let e1 = expand(&e1);
                 let vals = if e1.has_var(v) {
-                    solve_zero(&e1, v, ctx, 0).unwrap_or_default()
+                    solve_zero(&e1, v, ctx, 0)?
                 } else {
                     let mut e2 = eqs[1].clone();
                     for (w, val) in &s {
                         e2 = e2.subs(w, val);
                     }
-                    solve_zero(&expand(&e2), v, ctx, 0).unwrap_or_default()
+                    solve_zero(&expand(&e2), v, ctx, 0)?
                 };
                 for val in vals {
                     let mut full = s.clone();

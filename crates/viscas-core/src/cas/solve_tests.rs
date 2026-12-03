@@ -266,7 +266,7 @@ fn system_linear_underdetermined() {
 fn system_linear_symbolic() {
     assert_eq!(
         sys(&["a*x + y == 1", "x - y == 0"], &["x", "y"]),
-        "[[x = 1/(a + 1), y = 1/(a + 1)]]"
+        "[[x = 1/(a + 1), y = 1/(a + 1), _assuming = a + 1 ≠ 0]]"
     );
 }
 
