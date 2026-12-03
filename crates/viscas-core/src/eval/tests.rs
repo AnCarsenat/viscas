@@ -1260,6 +1260,22 @@ fn plot_fn_fallback_for_sums() {
 }
 
 #[test]
+fn plot_fn_never_returns_symbolic_values() {
+    // Exact constants are numbers on the plot path.
+    let f = plot("sqrt(2) x + π", &["x"], &Env::new());
+    assert!(close(
+        f.eval1(1.0),
+        2f64.sqrt() + std::f64::consts::PI,
+        1e-12
+    ));
+    // A CAS call yields an expression in the plot variable: evaluated.
+    let f = plot("diff(x^3, x)", &["x"], &Env::new());
+    assert!(close(f.eval1(2.0), 12.0, 1e-9), "{}", f.eval1(2.0));
+    let f = plot("expand((x + 1)^2)", &["x"], &Env::new());
+    assert!(close(f.eval1(3.0), 16.0, 1e-9), "{}", f.eval1(3.0));
+}
+
+#[test]
 fn plot_fn_fallback_recursive_fn() {
     let mut s = session();
     ev_with(&mut s, "fn sq(t) { t * t }");

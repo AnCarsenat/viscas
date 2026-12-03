@@ -706,6 +706,48 @@ struct Fallback {
     opts: EvalOptions,
     expr: Expr,
     vars: Vec<String>,
+    /// Set once a `float64` evaluation failed where exact (symbolic)
+    /// evaluation succeeds: CAS calls such as `diff(x^3, x)` need exact
+    /// arithmetic on their symbolic variable.
+    exact: std::sync::atomic::AtomicBool,
+}
+
+impl Fallback {
+    fn run(&self, args: &[f64], float64: bool) -> Option<EvalResult<Value>> {
+        let mut opts = self.opts.clone();
+        opts.float64 = float64;
+        let mut ev = Evaluator::shared(&self.env, &opts);
+        let scope = self
+            .vars
+            .iter()
+            .zip(args)
+            .map(|(n, x)| Number::f64(*x).map(|x| (n.clone(), Value::num(x))))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        ev.push_scope(scope);
+        Some(ev.eval(&self.expr))
+    }
+
+    fn value_f64(&self, v: EvalResult<Value>, args: &[f64]) -> f64 {
+        match v {
+            Ok(Value::Number(n)) if n.is_real() => fin(n.to_f64()),
+            Ok(Value::Bool(b)) => bool_f(b),
+            Ok(Value::Undefined) => undef(),
+            // A symbolic result (a CAS call binds its variable to a
+            // symbol): substitute the plot variables, evaluate numerically.
+            Ok(Value::Expr(s)) => {
+                let mut e = s.sym().clone();
+                for (n, x) in self.vars.iter().zip(args) {
+                    match Number::f64(*x) {
+                        Ok(v) => e = e.subs(n, &crate::cas::Sym::num(v)),
+                        Err(_) => return f64::NAN,
+                    }
+                }
+                crate::cas::approx_f64(&e).map_or(f64::NAN, fin)
+            }
+            _ => f64::NAN,
+        }
+    }
 }
 
 enum Imp {
@@ -748,23 +790,26 @@ impl PlotFn {
         match &self.imp {
             Imp::Compiled(n) => n.eval(args),
             Imp::Fallback(fb) => {
-                let mut ev = Evaluator::shared(&fb.env, &fb.opts);
-                let scope = fb
-                    .vars
-                    .iter()
-                    .zip(args)
-                    .map(|(n, x)| Number::f64(*x).map(|x| (n.clone(), Value::num(x))))
-                    .collect::<Result<_, _>>();
-                let Ok(scope) = scope else {
+                use std::sync::atomic::Ordering::Relaxed;
+                if fb.exact.load(Relaxed) {
+                    let Some(r) = fb.run(args, false) else {
+                        return f64::NAN;
+                    };
+                    return fb.value_f64(r, args);
+                }
+                let Some(r) = fb.run(args, true) else {
                     return f64::NAN;
                 };
-                ev.push_scope(scope);
-                match ev.eval(&fb.expr) {
-                    Ok(Value::Number(n)) if n.is_real() => fin(n.to_f64()),
-                    Ok(Value::Bool(b)) => bool_f(b),
-                    Ok(Value::Undefined) => undef(),
-                    _ => f64::NAN,
+                if r.is_err()
+                    && let Some(Ok(v)) = fb.run(args, false)
+                {
+                    let y = fb.value_f64(Ok(v), args);
+                    if !y.is_nan() {
+                        fb.exact.store(true, Relaxed);
+                    }
+                    return y;
                 }
+                fb.value_f64(r, args)
             }
         }
     }
@@ -828,6 +873,7 @@ pub fn compile_plot_fn(
                     opts,
                     expr: expr.clone(),
                     vars,
+                    exact: std::sync::atomic::AtomicBool::new(false),
                 })),
             })
         }

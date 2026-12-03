@@ -295,3 +295,21 @@ fn review_degree_of_zero_is_undefined() {
     assert_eq!(ev("degree(0, x)"), "undefined");
     assert_eq!(ev("degree(5)"), "0");
 }
+
+#[test]
+fn review_accumulating_surds_is_not_quadratic_bigfloat() {
+    let t = std::time::Instant::now();
+    let r = ev("∑(k = 1, 2000) sqrt(k)");
+    assert!(r.contains('√'), "{}", &r[..r.len().min(80)]);
+    assert!(
+        t.elapsed().as_secs_f64() < 20.0,
+        "2000 surds took {:?}",
+        t.elapsed()
+    );
+    let v = Session::new()
+        .eval("num(∑(k = 1, 2000) sqrt(k))")
+        .unwrap()
+        .to_f64();
+    let want: f64 = (1..=2000).map(|k| (k as f64).sqrt()).sum();
+    assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+}
