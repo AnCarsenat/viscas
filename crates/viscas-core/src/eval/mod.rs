@@ -227,6 +227,8 @@ mod value;
 #[cfg(test)]
 mod calculus_cas_tests;
 #[cfg(test)]
+mod calculus_review_tests;
+#[cfg(test)]
 mod cas_tests;
 #[cfg(test)]
 mod tests;
