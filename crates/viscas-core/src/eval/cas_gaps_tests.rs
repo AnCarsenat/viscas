@@ -55,3 +55,89 @@ fn domain_limit_outside() {
     let e = err("limit(√x, x, -1)");
     assert!(e.contains("not defined"), "{e}");
 }
+
+// ----- 2. ζ, η, arithmetico-geometric and power-series sums -------------------------
+
+cases! {
+    zeta_two: "summation(1/k^2, k, 1, ∞)" => "π^2/6";
+    zeta_four: "∑(k = 1, ∞) 1/k^4" => "π^4/90";
+    zeta_six_scaled: "summation(3/k^6, k, 1, ∞)" => "π^6/315";
+    zeta_odd_symbolic: "summation(1/k^3, k, 1, ∞)" => "zeta(3)";
+    zeta_shifted: "summation(1/k^2, k, 3, ∞)" => "π^2/6 - 5/4";
+    eta_one: "summation((-1)^(k+1)/k, k, 1, ∞)" => "ln(2)";
+    eta_two: "summation((-1)^(k+1)/k^2, k, 1, ∞)" => "π^2/12";
+    eta_three: "summation((-1)^k/k^3, k, 1, ∞)" => "-3zeta(3)/4";
+    zeta_fn_even: "zeta(2)" => "π^2/6";
+    zeta_fn_zero: "zeta(0)" => "-1/2";
+    zeta_fn_neg_odd: "zeta(-1)" => "-1/12";
+    zeta_fn_neg_even: "zeta(-2)" => "0";
+    zeta_fn_numeric: "zeta(3)" => "≈1.20205690316";
+    zeta_fn_half: "zeta(1/2)" => "≈-1.46035450881";
+    zeta_fn_neg_frac: "zeta(-1/2)" => "≈-0.207886224977";
+    zeta_fn_symbolic: "simplify(zeta(3) + zeta(3))" => "2zeta(3)";
+    arith_geo_inf: "summation(k/2^k, k, 1, ∞)" => "2";
+    arith_geo_inf_sq: "summation(k^2/2^k, k, 1, ∞)" => "6";
+    arith_geo_inf_poly: "summation((k + 1)/3^k, k, 0, ∞)" => "9/4";
+    exp_series: "summation(x^k/k!, k, 0, ∞)" => "e^x";
+    exp_series_shift: "summation(x^k/k!, k, 1, ∞)" => "e^x - 1";
+    exp_series_const: "summation(1/k!, k, 0, ∞)" => "e";
+    exp_series_two: "summation(2^k/fact(k), k, 0, ∞)" => "e^2";
+    sin_series: "summation((-1)^k x^(2k+1)/(2k+1)!, k, 0, ∞)" => "sin(x)";
+    cos_series: "summation((-1)^k x^(2k)/(2k)!, k, 0, ∞)" => "cos(x)";
+    cosh_series: "summation(x^(2k)/(2k)!, k, 0, ∞)" => "cosh(x)";
+    log_series_const: "summation(1/(k 2^k), k, 1, ∞)" => "ln(2)";
+    atan_series: "summation((-1)^k/(2k + 1), k, 0, ∞)" => "π/4";
+    odd_zeta: "summation(1/(2k + 1)^2, k, 0, ∞)" => "π^2/8";
+    shifted_zeta: "summation(1/(k + 1)^2, k, 1, ∞)" => "π^2/6 - 1";
+    poly_exp_series: "summation(k/k!, k, 1, ∞)" => "e";
+    poly_exp_series_x: "simplify(summation(k x^k/k!, k, 0, ∞))" => "e^x·x";
+    sinh_shift: "summation(x^(2k+1)/(2k+1)!, k, 1, ∞)" => "-x + sinh(x)";
+    log_plus_series: "summation((-1)^(k+1) x^k/k, k, 1, ∞)" => "ln(x + 1)";
+    atan_x_series: "summation((-1)^k x^(2k+1)/(2k+1), k, 0, ∞)" => "atan(x)";
+    geometric_symbolic: "summation(x^k, k, 0, ∞)" => "-1/(x - 1)";
+    arith_geo_symbolic: "summation(k x^k, k, 1, ∞)" => "x/(x - 1)^2";
+}
+
+#[test]
+fn zeta_divergent() {
+    for src in [
+        "summation(1/k, k, 1, ∞)",
+        "summation(1/√k, k, 1, ∞)",
+        "summation(2^k/k, k, 1, ∞)",
+        "summation((-1)^k, k, 1, ∞)",
+        "zeta(1)",
+    ] {
+        let e = err(src);
+        assert!(
+            e.contains("diverge") || e.contains("pole") || e.contains("undefined"),
+            "{src}: {e}"
+        );
+    }
+}
+
+#[test]
+fn arith_geo_finite_matches_direct_sums() {
+    for (f, lo) in [
+        ("k 2^k", 0),
+        ("k^2·3^k", 1),
+        ("(2k + 1) (1/2)^k", 0),
+        ("k x^k", 1),
+    ] {
+        for n in [3, 7] {
+            let diff = ev(&format!(
+                "s := summation({f}, k, {lo}, n); cancel(subs(s, n, {n}) - summation({f}, k, {lo}, {n}))"
+            ));
+            assert_eq!(diff, "0", "{f} up to {n}");
+        }
+    }
+}
+
+#[test]
+fn power_series_symbolic_ratio() {
+    let s = ev("summation(k x^k, k, 1, ∞)");
+    let v = ev(&format!("subs({s}, x, 1/3)"));
+    assert_eq!(v, "3/4", "{s}");
+    let l = ev("summation(x^k/k, k, 1, ∞)");
+    assert!(l.contains("ln"), "{l}");
+    assert_eq!(ev(&format!("simplify(subs({l}, x, 1/2))")), "ln(2)");
+}

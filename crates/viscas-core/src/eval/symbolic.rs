@@ -34,7 +34,7 @@ use crate::syntax::{CmpOp, Span};
 const ELEMENTARY: &[&str] = &[
     "sqrt", "cbrt", "root", "abs", "sign", "exp", "ln", "log", "sin", "cos", "tan", "sec", "csc",
     "cot", "asin", "acos", "atan", "asec", "acsc", "acot", "sinh", "cosh", "tanh", "csch", "sech",
-    "coth", "asinh", "acosh", "atanh", "floor", "ceil", "gamma", "fact",
+    "coth", "asinh", "acosh", "atanh", "floor", "ceil", "gamma", "fact", "zeta",
 ];
 
 const TRIG: &[&str] = &["sin", "cos", "tan", "sec", "csc", "cot"];

@@ -89,6 +89,9 @@ pub fn diff(e: &Sym, x: &str) -> Result<Sym, DiffError> {
                         "the derivative of gamma (digamma) is not supported".into(),
                     ));
                 }
+                Func::Zeta => {
+                    return Err(DiffError("the derivative of zeta is not supported".into()));
+                }
             };
             let rule = if u.as_var() == Some(x) {
                 f.name()

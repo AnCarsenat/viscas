@@ -193,6 +193,7 @@ pub(crate) fn func_special(f: Func, a: &Sym) -> Option<Sym> {
         Func::Sign => sign_special(a),
         Func::Floor | Func::Ceil => round_special(f, a),
         Func::Gamma => gamma_special(a),
+        Func::Zeta => zeta_special(a),
     }
 }
 
@@ -352,4 +353,33 @@ fn gamma_special(a: &Sym) -> Option<Sym> {
         return Some(Sym::pi().sqrt());
     }
     None
+}
+
+/// Exact `ζ(n)` for integers: `ζ(2m) = (−1)^(m+1) B_2m (2π)^(2m) / (2·(2m)!)`,
+/// `ζ(0) = −1/2`, `ζ(−n) = (−1)^n B_(n+1)/(n+1)`, the pole `ζ(1)`
+/// undefined. Odd `n > 1` stays symbolic.
+pub(crate) fn zeta_special(a: &Sym) -> Option<Sym> {
+    let n = a.as_integer()?.to_i64()?;
+    match n {
+        1 => Some(Sym::undefined()),
+        _ if n <= 0 => {
+            let m = n.unsigned_abs();
+            if m > 400 {
+                return None;
+            }
+            let b = crate::number::bernoulli(m + 1).ok()?;
+            let v = Sym::ratio(b / BigRational::from_integer(BigInt::from(m + 1)));
+            Some(if m % 2 == 1 { -v } else { v })
+        }
+        _ if n % 2 == 0 && n <= 400 => {
+            let b = crate::number::bernoulli(n as u64).ok()?;
+            let fact = crate::number::factorial(&BigInt::from(n)).ok()?;
+            // (2π)^n = 2^n π^n
+            let coef = b * BigRational::from_integer(num_traits::pow(BigInt::from(2), n as usize))
+                / BigRational::from_integer(BigInt::from(2) * fact);
+            let coef = if (n / 2) % 2 == 0 { -coef } else { coef };
+            Some(Sym::ratio(coef) * Sym::pow(Sym::pi(), Sym::int(n)))
+        }
+        _ => None,
+    }
 }

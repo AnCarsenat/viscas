@@ -62,6 +62,7 @@ pub enum Func {
     Floor,
     Ceil,
     Gamma,
+    Zeta,
 }
 
 impl Func {
@@ -85,6 +86,7 @@ impl Func {
             Func::Floor => "floor",
             Func::Ceil => "ceil",
             Func::Gamma => "gamma",
+            Func::Zeta => "zeta",
         }
     }
 
@@ -108,6 +110,7 @@ impl Func {
             "floor" => Func::Floor,
             "ceil" => Func::Ceil,
             "gamma" => Func::Gamma,
+            "zeta" => Func::Zeta,
             _ => return None,
         })
     }

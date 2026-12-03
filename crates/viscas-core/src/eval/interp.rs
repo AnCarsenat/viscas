@@ -559,6 +559,18 @@ impl<'a> Evaluator<'a> {
         let v = self.eval(expr)?;
         match op {
             PostfixOp::Factorial => {
+                // A symbolic argument stays exact: n! = Γ(n + 1).
+                if let Value::Expr(s) = &v
+                    && !self.opts.float64
+                    && !s.sym().is_rel()
+                    && !s.sym().is_constant()
+                {
+                    let g = crate::cas::Sym::func(
+                        crate::cas::Func::Gamma,
+                        s.sym() + crate::cas::Sym::one(),
+                    );
+                    return self.sym_result(g, false, span);
+                }
                 let prec = self.opts.precision;
                 self.map_num(&v, span, &|n| n.factorial(prec))
             }

@@ -414,6 +414,17 @@ static CATALOG: &[FnDoc] = &[
         C::NumberTheory,
     ),
     d(
+        "zeta",
+        &["zeta(s)"],
+        "Riemann zeta function ζ(s): exact at even positive and non-positive integers, numeric otherwise; ζ(1) is a pole",
+        &[
+            ("zeta(2)", "π^2/6"),
+            ("zeta(-1)", "-1/12"),
+            ("zeta(3)", "≈1.20205690316"),
+        ],
+        C::NumberTheory,
+    ),
+    d(
         "binom",
         &["binom(n, k)"],
         "binomial coefficient",
@@ -733,10 +744,14 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "summation",
         &["summation(f, k, a, b)", "∑(k = a, b) f"],
-        "sum with a closed form for symbolic or infinite upper bounds (polynomial, geometric, telescoping)",
+        "sum with a closed form for symbolic or infinite upper bounds (polynomial, geometric, arithmetico-geometric, telescoping, ζ(p) and alternating η(p), power series of exp/sin/cos/sinh/cosh/ln/atan; ln/atan series hold for |x| < 1)",
         &[
             ("summation(k^2, k, 1, n)", "n·(n + 1)(2n + 1)/6"),
             ("summation(1/2^k, k, 1, ∞)", "1"),
+            ("summation(1/k^2, k, 1, ∞)", "π^2/6"),
+            ("summation((-1)^(k+1)/k, k, 1, ∞)", "ln(2)"),
+            ("summation(k/2^k, k, 1, ∞)", "2"),
+            ("summation(x^k/k!, k, 0, ∞)", "e^x"),
         ],
         C::Calculus,
     ),

@@ -303,7 +303,7 @@ error_cases! {
     index_fraction: "[1, 2, 3][1.5]" => ErrorKind::Index,
     units_unsupported: "5 km to m" => ErrorKind::Unsupported,
     indefinite_integral: "∫ e^(u^2) du" => ErrorKind::Unsupported,
-    infinite_sum: "∑(k = 1, ∞) 1/k^2" => ErrorKind::Unsupported,
+    infinite_sum: "∑(k = 1, ∞) 1/(k^3 + 1)" => ErrorKind::Unsupported,
     redefine_builtin: "sin := 3" => ErrorKind::Definition,
     redefine_constant: "π := 3" => ErrorKind::Definition,
     complex_ordering: "i < 1" => ErrorKind::NotReal,

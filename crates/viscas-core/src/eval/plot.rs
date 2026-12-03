@@ -640,6 +640,7 @@ impl Compiler<'_> {
             "frac" => one(frac_f),
             "fact" => one(fact_f),
             "gamma" => one(gamma_f),
+            "zeta" => one(crate::number::zeta_f64),
             _ => None,
         };
         if let Some(f) = f1 {

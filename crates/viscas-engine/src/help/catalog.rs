@@ -276,7 +276,7 @@ fn category(name: &str) -> &'static str {
         }
         "sqrt" | "cbrt" | "root" | "exp" | "ln" | "log" | "abs" | "sign" => "elementary",
         "floor" | "ceil" | "round" | "trunc" | "frac" => "rounding",
-        "gcd" | "lcm" | "fact" | "gamma" | "binom" | "perm" | "isprime" | "factor" => {
+        "gcd" | "lcm" | "fact" | "gamma" | "zeta" | "binom" | "perm" | "isprime" | "factor" => {
             "number theory"
         }
         "min" | "max" | "sum" | "prod" | "len" | "sort" | "reverse" | "range" => "lists",
@@ -328,6 +328,7 @@ fn examples(name: &str) -> &'static [&'static str] {
         "arg" => &["arg(i) = π/2"],
         "transpose" => &["transpose([[1, 2], [3, 4]])"],
         "gamma" => &["gamma(5) = 24"],
+        "zeta" => &["zeta(2) = π^2/6"],
         _ => &[],
     }
 }

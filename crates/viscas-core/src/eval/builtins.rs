@@ -113,6 +113,7 @@ pub static BUILTINS: &[Builtin] = &[
     b!("lcm", 1, VAR, b_lcm),
     b!("fact", 1, 1, b_fact),
     b!("gamma", 1, 1, b_gamma),
+    b!("zeta", 1, 1, b_zeta),
     b!("binom", 2, 2, b_binom),
     b!("perm", 2, 2, b_perm),
     b!("isprime", 1, 1, b_isprime),
@@ -271,6 +272,7 @@ num1!(b_trunc, |n, _p| n.trunc());
 num1!(b_frac, |n, _p| Ok(n - &n.floor()?));
 num1!(b_fact, |n, p| n.factorial(p));
 num1!(b_gamma, |n, p| n.gamma(p));
+num1!(b_zeta, |n, p| n.zeta(p));
 num1!(b_re, |n, _p| Ok(n.re()));
 num1!(b_im, |n, _p| Ok(n.im()));
 num1!(b_conj, |n, _p| Ok(n.conj()));
