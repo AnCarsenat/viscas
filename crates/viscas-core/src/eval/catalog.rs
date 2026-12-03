@@ -660,9 +660,10 @@ static CATALOG: &[FnDoc] = &[
             "solve([eq1, eq2], [x, y])",
             "solve(ineq, x)",
         ],
-        "exact solutions of equations, systems and inequalities; a, b restrict to a domain",
+        "exact solutions of equations, systems and inequalities; a, b restrict to a domain. The domain of the original expression is respected (x/x needs x ≠ 0)",
         &[
             ("solve(x^2 = 4, x)", "[-2, 2]"),
+            ("solve(x/x > 0, x)", "[x < 0, x > 0]"),
             ("solve(x^2 - 2 = 0, x)", "[-√2, √2]"),
             ("solve(x^2 < 4, x)", "[-2 < x < 2]"),
             ("solve([x + y = 3, x - y = 1], [x, y])", "[[x = 2, y = 1]]"),
@@ -707,9 +708,10 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "limit",
         &["limit(f, x, a)", "limit(f, x, a, \"+\")", "limit(f, x, ∞)"],
-        "limit at a point (two-sided or one-sided) or at ±∞; ∞ is a symbol",
+        "limit at a point (two-sided or one-sided) or at ±∞; ∞ is a symbol; at a domain boundary only the side inside the domain counts",
         &[
             ("limit(sin(x)/x, x, 0)", "1"),
+            ("limit(ln(x), x, 0)", "-∞"),
             ("limit((1 + 1/x)^x, x, ∞)", "e"),
             ("limit(1/x, x, 0, \"+\")", "∞"),
         ],

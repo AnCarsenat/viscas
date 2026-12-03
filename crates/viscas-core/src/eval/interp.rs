@@ -70,6 +70,15 @@ pub struct Evaluator<'a> {
     /// Symbolic mode (arguments of CAS functions): unknown names are
     /// symbols and functions stay exact.
     pub(crate) symbolic: bool,
+    /// While the equation argument of a domain-aware CAS builtin
+    /// (`solve`, `limit`) is evaluated: the domain conditions of the
+    /// original expression (`d ≠ 0` for every symbolic denominator,
+    /// `u > 0` for logarithms, `r ≥ 0` for even roots), recorded before
+    /// the canonical constructors fold them away (`x/x = 1`).
+    pub(crate) domain_log: Option<Vec<crate::cas::Sym>>,
+    /// The domain conditions of the call being dispatched, taken by the
+    /// builtin.
+    pub(crate) pending_domain: Option<Vec<crate::cas::Sym>>,
     _guard: Option<InterruptGuard>,
 }
 
@@ -100,6 +109,8 @@ impl<'a> Evaluator<'a> {
             captured: Arc::new(Vec::new()),
             pi: None,
             symbolic: false,
+            domain_log: None,
+            pending_domain: None,
             _guard: guard,
         }
     }

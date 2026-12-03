@@ -1172,12 +1172,17 @@ pub fn solve_inequality(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
         .enumerate()
         .map(|(i, op)| (&items[i] - &items[i + 1], *op))
         .collect();
+    sign_chart(rel, &links, x)
+}
+
+/// Real solution set of the conjunction `f_i op_i 0` (`None`: all reals).
+fn sign_chart(rel: &Sym, links: &[(Sym, CmpOp)], x: &str) -> R<Option<Vec<Sym>>> {
     let ctx = Ctx {
         complex: false,
         param: "k".into(),
     };
     let mut crit: Vec<(f64, Sym)> = Vec::new();
-    for (f, _) in &links {
+    for (f, _) in links {
         if !f.has_var(x) {
             continue;
         }
@@ -1324,6 +1329,136 @@ pub fn solve_inequality(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
     }
     record("sign chart", || (rel.clone(), Sym::raw_add(out.clone())));
     Ok(Some(out))
+}
+
+// ----- the domain of the original expression -------------------------------------
+
+/// The domain conditions (`f op 0` relations) that constrain `x` alone.
+fn domain_links(conds: &[Sym], x: &str) -> Vec<(Sym, CmpOp)> {
+    let mut out: Vec<(Sym, CmpOp)> = Vec::new();
+    for c in conds {
+        let Node::Rel(items, ops) = c.node() else {
+            continue;
+        };
+        if ops.len() != 1 || items.len() != 2 {
+            continue;
+        }
+        let f = &items[0] - &items[1];
+        let vars = f.free_vars();
+        if vars.len() != 1 || !vars.contains(x) {
+            continue;
+        }
+        if !out.iter().any(|(g, o)| *g == f && *o == ops[0]) {
+            out.push((f, ops[0]));
+        }
+    }
+    out
+}
+
+/// Does `x = v` satisfy every domain link? Values with free parameters
+/// (periodic families) pass.
+fn in_domain(links: &[(Sym, CmpOp)], x: &str, v: &Sym, complex: bool) -> bool {
+    links.iter().all(|(f, op)| {
+        let s = f.subs(x, v);
+        if s.has_undefined() {
+            return false;
+        }
+        if !s.is_constant() {
+            return true;
+        }
+        let Ok(n) = approx(&s, work_prec()) else {
+            return false;
+        };
+        let (re, im) = n.to_complex_f64();
+        let tol = 1e-20 * term_scale(&s).max(1.0);
+        let zero = s.is_exact_zero() || re.hypot(im) <= tol;
+        if *op == CmpOp::Ne {
+            return !zero;
+        }
+        if !complex && im.abs() > tol {
+            return false;
+        }
+        match op {
+            CmpOp::Lt => !zero && re < 0.0,
+            CmpOp::Le => zero || re < 0.0,
+            CmpOp::Gt => !zero && re > 0.0,
+            CmpOp::Ge => zero || re > 0.0,
+            _ => zero,
+        }
+    })
+}
+
+/// The real set where every condition holds (`None`: all reals), as
+/// interval relations like the inequality solver's.
+pub fn domain_set(conds: &[Sym], x: &str) -> R<Option<Vec<Sym>>> {
+    let links = domain_links(conds, x);
+    if links.is_empty() {
+        return Ok(None);
+    }
+    let rel = Sym::raw_add(conds.to_vec());
+    sign_chart(&rel, &links, x)
+}
+
+/// Do the conditions hold at the real point `t` (numerically)?
+pub fn domain_holds_at(conds: &[Sym], x: &str, t: f64) -> bool {
+    domain_links(conds, x).iter().all(|(f, op)| {
+        let v = eval_f64(f, x, t);
+        if !v.is_finite() {
+            return false;
+        }
+        match op {
+            CmpOp::Lt => v < 0.0,
+            CmpOp::Le => v <= 0.0,
+            CmpOp::Gt => v > 0.0,
+            CmpOp::Ge => v >= 0.0,
+            CmpOp::Ne => v != 0.0,
+            CmpOp::Eq => v == 0.0,
+        }
+    })
+}
+
+/// [`solve`] restricted to the domain of the original expression: `conds`
+/// are relations `f op 0` collected before canonicalization (`x/x` folds
+/// to 1 but still needs `x ≠ 0`). Solutions outside the domain are
+/// dropped, an identity becomes the domain itself, and inequalities are
+/// intersected with it. Conditions on other symbols are ignored.
+pub fn solve_in_domain(eq: &Sym, x: &str, opts: &SolveOptions, conds: &[Sym]) -> R<Solution> {
+    let links = domain_links(conds, x);
+    if links.is_empty() {
+        return solve(eq, x, opts);
+    }
+    if let Node::Rel(items, ops) = eq.node()
+        && ops.iter().any(|o| *o != CmpOp::Eq)
+    {
+        let mut all: Vec<(Sym, CmpOp)> = ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| (&items[i] - &items[i + 1], *op))
+            .collect();
+        all.extend(links.iter().cloned());
+        if let Ok(r) = sign_chart(eq, &all, x) {
+            record("restrict to the domain", || {
+                (eq.clone(), Sym::raw_add(conds.to_vec()))
+            });
+            return Ok(match r {
+                Some(v) => Solution::Intervals(v),
+                None => Solution::All,
+            });
+        }
+        return solve(eq, x, opts);
+    }
+    Ok(match solve(eq, x, opts)? {
+        Solution::Values(v) => Solution::Values(
+            v.into_iter()
+                .filter(|c| in_domain(&links, x, c, opts.complex))
+                .collect(),
+        ),
+        Solution::All => match domain_set(conds, x) {
+            Ok(Some(v)) => Solution::Intervals(v),
+            _ => Solution::All,
+        },
+        other => other,
+    })
 }
 
 fn flip(op: CmpOp) -> CmpOp {
