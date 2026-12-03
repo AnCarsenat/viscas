@@ -269,3 +269,32 @@ fn new_antiderivatives_verified() {
         assert_eq!(check, "[true, true, true]", "{f}");
     }
 }
+
+// ----- 6. absolute values / even roots of squares, call-or-product -----------------
+
+cases! {
+    abs_sqrt_square: "solve(√(x^2) = x, x)" => "[x ≥ 0]";
+    abs_sqrt_square_neg: "solve(√(x^2) = -x, x)" => "[x ≤ 0]";
+    abs_identity: "solve(|x| = x, x)" => "[x ≥ 0]";
+    abs_identity_neg: "solve(|x| = -x, x)" => "[x ≤ 0]";
+    abs_shifted: "solve(|x - 1| = x - 1, x)" => "[x ≥ 1]";
+    abs_fourth_root: "solve(root(x^4, 4) = x, x)" => "[x ≥ 0]";
+    abs_plain_still_values: "solve(|x| = 2, x)" => "[-2, 2]";
+    abs_ineq: "solve(√(x^2) < 2, x)" => "[-2 < x < 2]";
+    abs_no_solution: "solve(|x| = x - 1, x)" => "[]";
+    product_call_pow: "expand(x (y + 1)^2)" => "x·y^2 + 2x·y + x";
+    product_call_pow_nospace: "expand(x(y + 1)^2)" => "x·y^2 + 2x·y + x";
+    product_call_pow_number: "a := 3; a (2)^2" => "12";
+    product_call_fact: "expand(x (3)!)" => "6x";
+    product_number_paren: "expand(2 (x + 1)^2)" => "2x^2 + 4x + 2";
+    product_call_solve: "solve(x (x - 1)^2 = 0, x)" => "[0, 1]";
+    product_call_limit: "limit(x (x + 1)^2/x, x, 0)" => "1";
+    product_call_function_stays_call: "f(t) := t + 1; f (2)^2" => "9";
+}
+
+#[test]
+fn product_call_in_plots() {
+    let e = crate::syntax::parse_expr("x (x + 1)^2").expect("parses");
+    let f = compile_plot_fn(&e, &["x"], &Env::new(), &EvalOptions::default()).expect("compiles");
+    assert!((f.eval(&[2.0]) - 18.0).abs() < 1e-12);
+}

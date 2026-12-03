@@ -554,8 +554,44 @@ impl<'a> Evaluator<'a> {
         Ok(acc)
     }
 
+    /// `name(arg)` whose callee is not a function: the parser always builds
+    /// a call (it binds tighter than `^` and `!`), but it means
+    /// `name·arg`, so a following `^`/`!` applies to `arg` alone. Returns
+    /// `(callee, arg)` in that case.
+    fn product_call<'e>(&mut self, e: &'e Expr) -> EvalResult<Option<(&'e Expr, &'e Expr)>> {
+        let ExprKind::Call { callee, args } = &*e.kind else {
+            return Ok(None);
+        };
+        let ExprKind::Ident(name) = &*callee.kind else {
+            return Ok(None);
+        };
+        if args.len() != 1 {
+            return Ok(None);
+        }
+        let name = canonical_name(name);
+        let product = match self.lookup_known(name, callee.span)? {
+            Some(Value::Function(_)) => false,
+            Some(_) => true,
+            None => self.symbolic && !name.starts_with("log_") && self.split_name(name).is_none(),
+        };
+        Ok(product.then_some((callee, &args[0])))
+    }
+
     #[inline(never)]
     fn eval_postfix(&mut self, op: PostfixOp, expr: &Expr, span: Span) -> EvalResult<Value> {
+        if let Some((callee, arg)) = self.product_call(expr)? {
+            // `x (3)!` is `x·3!` when x is not a function.
+            let c = self.eval(callee)?;
+            let inner = Expr::new(
+                ExprKind::Postfix {
+                    op,
+                    expr: arg.clone(),
+                },
+                span,
+            );
+            let p = self.eval(&inner)?;
+            return self.arith(Arith::Mul, c, p, span);
+        }
         let v = self.eval(expr)?;
         match op {
             PostfixOp::Factorial => {
@@ -694,6 +730,16 @@ impl<'a> Evaluator<'a> {
                 "units are not supported yet (planned milestone)",
                 span,
             ));
+        }
+        if op == BinOp::Pow
+            && let Some((callee, arg)) = self.product_call(lhs)?
+        {
+            // `x (y + 1)^2` is `x·(y + 1)^2` when x is not a function.
+            let c = self.eval(callee)?;
+            let base = self.eval(arg)?;
+            let e = self.eval(rhs)?;
+            let p = self.arith(Arith::Pow, base, e, span)?;
+            return self.arith(Arith::Mul, c, p, span);
         }
         let a = self.eval(lhs)?;
         let b = self.eval(rhs)?;
