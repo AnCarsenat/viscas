@@ -69,6 +69,13 @@ pub fn apply(prefs: &Preferences) {
     });
 }
 
+/// Application shutdown: releases the provider before thread-locals are
+/// destroyed (the display keeps its own reference).
+pub fn shutdown() {
+    let provider = PROVIDER.with_borrow_mut(Option::take);
+    drop(provider);
+}
+
 /// Sets GTK's `gtk-font-rendering` (GTK 4.16+; a no-op before) from
 /// Preferences ▸ Interface ▸ Font Rendering. GTK's `automatic` mode
 /// renders unhinted glyphs; at our 11–12 px sizes on a 1× display a `=`

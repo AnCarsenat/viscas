@@ -57,9 +57,13 @@ pub fn start(pick: Pick) {
 }
 
 /// Ends picking.
+///
+/// Runs from the export dialog's `destroy` handler, so it tolerates
+/// destroyed thread-locals (exit) and drops the pick outside the borrow.
 pub fn stop() {
-    PICK.with_borrow_mut(|p| *p = None);
-    DRAGGING.set(None);
+    let pick = PICK.try_with(|p| p.borrow_mut().take()).ok().flatten();
+    drop(pick);
+    let _ = DRAGGING.try_with(|d| d.set(None));
     redraw();
 }
 

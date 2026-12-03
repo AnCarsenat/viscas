@@ -212,21 +212,49 @@ impl ExportDialog {
         inner.connect(&inner);
         inner.apply_preset(&preset);
         inner.w.window.present();
-        // The state lives in KEEP while the window exists (no Rc cycle
-        // through the window's own closures); destroying the window drops
-        // it so the next open builds a fresh dialog.
-        let weak = Rc::downgrade(&inner);
-        inner.w.window.connect_destroy(move |_| {
-            pick::stop();
-            if let Some(i) = weak.upgrade()
-                && let Some(t) = i.preview_token.borrow_mut().take()
-            {
-                t.cancel();
-            }
-            OPEN.with_borrow_mut(|o| *o = Weak::new());
-            KEEP.with_borrow_mut(|k| *k = None);
+        // The state lives in KEEP while the dialog is open (no Rc cycle
+        // through the window's own closures). KEEP itself holds the window,
+        // so GTK never disposes it (and never emits `destroy`) while KEEP
+        // is set: closing must release it, so the next open builds a fresh
+        // dialog and nothing is left to be finalized at process exit.
+        inner.w.window.connect_close_request(|_| {
+            release();
+            glib::Propagation::Proceed
         });
+        inner.w.window.connect_destroy(|_| release());
     }
+
+    /// Closes the open dialog without its close handlers (application
+    /// shutdown), so its state is dropped while the main loop and
+    /// thread-locals are still alive.
+    pub fn shutdown() {
+        let window = OPEN.with_borrow(Weak::upgrade).map(|i| i.w.window.clone());
+        release();
+        if let Some(w) = window {
+            w.destroy();
+        }
+    }
+}
+
+/// Stops the dialog's pick and preview and clears its slots.
+///
+/// The state is dropped outside the borrow (dropping it may finalize the
+/// window, whose `destroy` handler calls this again), and slots already
+/// destroyed at thread exit are skipped instead of panicking inside a GTK
+/// callback.
+fn release() {
+    pick::stop();
+    let open = OPEN
+        .try_with(|o| o.replace(Weak::new()))
+        .unwrap_or_default();
+    if let Some(t) = open
+        .upgrade()
+        .and_then(|i| i.preview_token.borrow_mut().take())
+    {
+        t.cancel();
+    }
+    let kept = KEEP.try_with(|k| k.borrow_mut().take()).ok().flatten();
+    drop(kept);
 }
 
 impl Inner {
@@ -1123,6 +1151,31 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::parse_number;
+
+    /// `release` runs from the window's `destroy` handler, which can fire
+    /// while thread-locals are destroyed at exit (the panic was inside a
+    /// GTK callback, so it aborted the app).
+    #[test]
+    fn release_tolerates_destroyed_thread_locals() {
+        struct AtExit;
+        impl Drop for AtExit {
+            fn drop(&mut self) {
+                super::release();
+            }
+        }
+        thread_local! {
+            static AT_EXIT: std::cell::RefCell<Option<AtExit>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        std::thread::spawn(|| {
+            // Registered first, so destroyed after the slots `release`
+            // touches (thread-locals are destroyed in reverse order).
+            AT_EXIT.with_borrow_mut(|a| *a = Some(AtExit));
+            super::release();
+        })
+        .join()
+        .expect("release at thread exit");
+    }
 
     #[test]
     fn huge_expressions_do_not_hang() {

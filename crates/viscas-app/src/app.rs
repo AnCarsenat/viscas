@@ -43,9 +43,13 @@ pub fn build() -> gtk::Application {
     let ctx = AppCtx::new();
     let startup_ctx = ctx.clone();
     app.connect_startup(move |app| setup(app, &startup_ctx));
-    // Write a pending automatic preferences save before exiting.
+    // Write a pending automatic preferences save before exiting, then tear
+    // the UI down while the main loop and thread-locals still exist.
     let shutdown_ctx = ctx.clone();
-    app.connect_shutdown(move |_| settings::flush(&shutdown_ctx));
+    app.connect_shutdown(move |_| {
+        settings::flush(&shutdown_ctx);
+        teardown();
+    });
     app.connect_activate(move |app| {
         let window = app
             .active_window()
@@ -53,6 +57,27 @@ pub fn build() -> gtk::Application {
         window.present();
     });
     app
+}
+
+/// Destroys every window and releases the GTK objects held in
+/// thread-locals.
+///
+/// Without this, objects that outlive `main` (the export dialog kept in a
+/// thread-local, a window left open by `app.quit`) are finalized while the
+/// thread-locals are destroyed after `main` returns; their `destroy`
+/// handlers then touch thread-locals that are already gone, which panics
+/// inside a GTK callback and aborts the process.
+fn teardown() {
+    crate::export::shutdown();
+    for window in gtk::Window::list_toplevels() {
+        if let Ok(window) = window.downcast::<gtk::Window>() {
+            window.destroy();
+        }
+    }
+    crate::doc_ui::shutdown();
+    crate::editors::console::style::shutdown();
+    crate::theme::shutdown();
+    settings::shutdown();
 }
 
 fn setup(app: &gtk::Application, ctx: &AppCtx) {
@@ -65,13 +90,18 @@ fn setup(app: &gtk::Application, ctx: &AppCtx) {
     // Quit goes through the window's close flow: one save prompt for the
     // shared document; Cancel aborts the whole quit.
     let quit = gio::ActionEntry::builder("quit")
-        .activate(|app: &gtk::Application, _, _| match app.active_window() {
-            Some(w) => {
-                if WidgetExt::activate_action(&w, "win.quit-request", None).is_err() {
-                    app.quit();
-                }
+        .activate(|app: &gtk::Application, _, _| {
+            // The active window may be a dialog without the action (the
+            // export dialog); ask through the first window that has it so
+            // the save prompt is never skipped.
+            let active = app.active_window();
+            let asked = active
+                .into_iter()
+                .chain(app.windows())
+                .any(|w| WidgetExt::activate_action(&w, "win.quit-request", None).is_ok());
+            if !asked {
+                app.quit();
             }
-            None => app.quit(),
         })
         .build();
     let about = gio::ActionEntry::builder("about")

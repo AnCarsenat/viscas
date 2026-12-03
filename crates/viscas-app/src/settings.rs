@@ -69,6 +69,13 @@ pub fn flush(ctx: &AppCtx) {
     }
 }
 
+/// Application shutdown: drops the settings portal proxy (and its signal
+/// handler) before thread-locals are destroyed.
+pub fn shutdown() {
+    let proxy = PORTAL.with_borrow_mut(Option::take);
+    drop(proxy);
+}
+
 /// Loads the preferences file into `ctx`. When part of the file had to be
 /// discarded, the original is backed up first and a notice is recorded.
 fn load_into(ctx: &AppCtx) {

@@ -116,6 +116,13 @@ impl Drop for BusyGuard {
     }
 }
 
+/// Application shutdown: drops queued saves/opens (and the windows they
+/// reference) before thread-locals are destroyed.
+pub fn shutdown() {
+    let queue = QUEUE.with_borrow_mut(std::mem::take);
+    drop(queue);
+}
+
 /// Starts the next queued job when nothing runs and no prompt shows.
 fn run_next_job() {
     if BUSY.get() || ASKING.get() {
@@ -471,7 +478,11 @@ impl DocUi {
             CLOSING.set(true);
             let app = this.window().and_then(|w| w.application());
             if let Some(app) = app {
-                for w in app.windows() {
+                // Main windows first: their floating windows then close
+                // without editing the layout.
+                let mut windows = app.windows();
+                windows.sort_by_key(|w| !w.is::<gtk::ApplicationWindow>());
+                for w in windows {
                     w.close();
                 }
             }

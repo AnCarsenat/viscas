@@ -119,6 +119,24 @@ pub fn cancel_running() {
     }
 }
 
+/// Application shutdown: cancels the running export (its worker only
+/// talks to the main loop through a channel, which nobody polls once
+/// the loop stops), destroys the dialog and drops the widgets and
+/// sources held in thread-locals, so none of them is finalized while
+/// thread-locals are destroyed after `main` returns.
+pub fn shutdown() {
+    if let Some(run) = RUNNING.with_borrow_mut(Option::take) {
+        run.token.cancel();
+    }
+    dialog::ExportDialog::shutdown();
+    pick::stop();
+    let status = STATUS.with_borrow_mut(Option::take);
+    drop(status);
+    if let Some(id) = HIDE.with_borrow_mut(Option::take) {
+        id.remove();
+    }
+}
+
 /// Is `id` the current run? Messages of superseded runs are ignored.
 fn is_current(id: u64) -> bool {
     RUNNING.with_borrow(|r| r.as_ref().is_some_and(|run| run.id == id))

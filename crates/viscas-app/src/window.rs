@@ -40,6 +40,7 @@ pub fn build(app: &gtk::Application, ctx: &AppCtx) -> gtk::ApplicationWindow {
     crate::compose::install(&window);
     install_actions(&window, &areas, &palette);
     crate::doc_ui::install(&window, ctx, &areas, status_widgets);
+    close_with_main(&window);
     ctx.add_command_provider(WindowCommands::new(&window, ctx));
     ctx.add_command_provider(AreaCommands::new(&areas));
     ctx.add_command_provider(crate::editors::scene_tree::ops::NodeCommands::new(ctx));
@@ -503,6 +504,32 @@ pub fn text_undo_target(window: &gtk::Window, redo: bool) -> Option<gtk::Widget>
         w = cur.parent();
     }
     None
+}
+
+/// Closing the main window (after its save prompt) quits: the other
+/// windows (floating areas, preferences, export) close with it. GTK only
+/// honours `destroy_with_parent` once the main window is finalized, which
+/// Rust references delay, so they would otherwise keep the app running.
+fn close_with_main(window: &gtk::ApplicationWindow) {
+    window.connect_unmap(|main| {
+        let Some(app) = main.application() else {
+            return;
+        };
+        let main: gtk::Window = main.clone().upcast();
+        // Closed on idle: not from inside the main window's teardown.
+        glib::idle_add_local_once(move || {
+            let windows = app.windows();
+            let other_main = windows
+                .iter()
+                .any(|w| *w != main && w.is::<gtk::ApplicationWindow>() && w.is_visible());
+            if main.is_visible() || other_main {
+                return;
+            }
+            for w in windows.into_iter().filter(|w| *w != main) {
+                w.close();
+            }
+        });
+    });
 }
 
 fn install_actions(window: &gtk::ApplicationWindow, areas: &Areas, palette: &Palette) {
