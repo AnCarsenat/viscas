@@ -1883,11 +1883,19 @@ impl Areas {
         }
         let id = f.id;
         let weak = self.downgrade();
+        let main_weak = main.downgrade();
         window.connect_close_request(move |_| {
-            if let Some(a) = weak.upgrade() {
-                a.close_window(id);
+            // Closing a floating window closes its areas (a layout edit),
+            // unless the main window is gone or closing (app quit): then
+            // the window just closes and the layout is kept.
+            let main_open = main_weak.upgrade().is_some_and(|m| m.is_visible());
+            match weak.upgrade() {
+                Some(a) if main_open => {
+                    a.close_window(id);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
             }
-            glib::Propagation::Stop
         });
         self.install_drop_target(&window, Host::Floating(id));
         crate::keymap::live::install(&window, &self.inner.ctx);

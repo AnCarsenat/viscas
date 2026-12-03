@@ -214,6 +214,8 @@ fn lookup_in(context: Context, chords: &[Chord], deferred: bool) -> Option<(Stri
 
 /// Suspends dispatching (the keymap editor is capturing a chord).
 pub fn set_capturing(on: bool) {
+    // Cell<bool> with a const initializer: never destroyed, safe from
+    // `destroy` handlers at exit.
     CAPTURING.set(on);
 }
 

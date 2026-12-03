@@ -357,6 +357,13 @@ fn apply(prefs: &Preferences) {
     });
 }
 
+/// Application shutdown: releases the provider before thread-locals are
+/// destroyed (the display keeps its own reference).
+pub fn shutdown() {
+    let provider = PROVIDER.with_borrow_mut(Option::take);
+    drop(provider);
+}
+
 /// Installs the stylesheet (once) and keeps it in sync with `ctx`'s
 /// preferences.
 pub fn ensure(ctx: &AppCtx) {

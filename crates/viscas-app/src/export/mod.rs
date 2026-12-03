@@ -50,6 +50,10 @@ struct Running {
     token: CancelToken,
     /// The user pressed cancel ("cancelling…" until the worker stops).
     cancelled: bool,
+    /// Destination file, if any (its temporary file is removed when the
+    /// app quits mid-export).
+    file: Option<PathBuf>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Status-bar widgets showing the running export.
@@ -119,15 +123,41 @@ pub fn cancel_running() {
     }
 }
 
+/// Application shutdown: cancels the running export (its worker only
+/// talks to the main loop through a channel, which nobody polls once
+/// the loop stops), destroys the dialog and drops the widgets and
+/// sources held in thread-locals, so none of them is finalized while
+/// thread-locals are destroyed after `main` returns.
+pub fn shutdown() {
+    if let Some(run) = RUNNING.with_borrow_mut(Option::take) {
+        run.token.cancel();
+        // Give the worker a moment to notice; exit must not block on it.
+        if let Some(worker) = &run.worker {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while !worker.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if let Some(path) = &run.file {
+            let _ = std::fs::remove_file(temp_path(path));
+        }
+    }
+    dialog::ExportDialog::shutdown();
+    pick::stop();
+    let status = STATUS.with_borrow_mut(Option::take);
+    drop(status);
+    if let Some(id) = HIDE.with_borrow_mut(Option::take) {
+        id.remove();
+    }
+}
+
 /// Is `id` the current run? Messages of superseded runs are ignored.
 fn is_current(id: u64) -> bool {
     RUNNING.with_borrow(|r| r.as_ref().is_some_and(|run| run.id == id))
 }
 
-/// Writes `bytes` to `path` atomically: a temporary file in the same
-/// directory, synced, then renamed over the target.
-pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
+/// The temporary file `write_atomic` writes before renaming it to `path`.
+fn temp_path(path: &std::path::Path) -> PathBuf {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -136,12 +166,32 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "export".to_owned());
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    dir.join(format!(".{name}.{}.tmp", std::process::id()))
+}
+
+/// Writes `bytes` to `path` atomically: a temporary file in the same
+/// directory, synced, then renamed over the target. Gives up (removing
+/// the temporary file) once `cancel` is set, so quitting mid-export
+/// leaves no file behind.
+pub fn write_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+    cancel: &CancelToken,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = temp_path(path);
+    let cancelled = || std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled");
     let write = || -> std::io::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         std::fs::rename(&tmp, path)
     };
     let result = write();
@@ -228,21 +278,24 @@ pub fn run(
     }
     let id = NEXT_RUN.get() + 1;
     NEXT_RUN.set(id);
+    let token = prepared.cancel_token();
+    let file = match &dest {
+        Dest::File(p) => Some(p.clone()),
+        Dest::Clipboard => None,
+    };
     RUNNING.with_borrow_mut(|r| {
         *r = Some(Running {
             id,
-            token: prepared.cancel_token(),
+            token: token.clone(),
             cancelled: false,
+            file: file.clone(),
+            worker: None,
         });
     });
     let format = req.settings.format;
     show_status(&format!("exporting {}…", format.short()), Some(0.0), true);
     let (tx, rx) = mpsc::channel::<Msg>();
-    let file = match &dest {
-        Dest::File(p) => Some(p.clone()),
-        Dest::Clipboard => None,
-    };
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("viscas-export".into())
         .spawn(move || {
             let progress_tx = tx.clone();
@@ -251,7 +304,7 @@ pub fn run(
             });
             // Files are written here too, off the UI thread.
             let result = match (result, &file) {
-                (Ok(out), Some(path)) => write_atomic(path, &out.bytes)
+                (Ok(out), Some(path)) => write_atomic(path, &out.bytes, &token)
                     .map(|_| job::Output {
                         bytes: Vec::new(),
                         notes: out.notes,
@@ -262,6 +315,11 @@ pub fn run(
             let _ = tx.send(Msg::Done(id, result));
         })
         .ok();
+    RUNNING.with_borrow_mut(|r| {
+        if let Some(run) = r.as_mut().filter(|run| run.id == id) {
+            run.worker = worker;
+        }
+    });
     let mut done = Some(done);
     glib::timeout_add_local(Duration::from_millis(40), move || {
         loop {
@@ -686,11 +744,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("viscas-export-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("out.svg");
-        write_atomic(&path, b"one").unwrap();
-        write_atomic(&path, b"two").unwrap();
+        write_atomic(&path, b"one", &CancelToken::new()).unwrap();
+        write_atomic(&path, b"two", &CancelToken::new()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         let entries = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(entries, 1, "no temporary file left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_write_leaves_no_file() {
+        let dir = std::env::temp_dir().join(format!("viscas-export-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.png");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(write_atomic(&path, b"x", &cancel).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

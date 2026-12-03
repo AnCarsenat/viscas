@@ -1100,12 +1100,18 @@ fn register_instance(vp: &Viewport) {
 
 /// The newest viewport editor that is on screen.
 pub fn active() -> Option<Viewport> {
-    INSTANCES.with_borrow(|v| {
-        v.iter()
-            .rev()
-            .filter_map(WeakViewport::upgrade)
-            .find(|vp| vp.area.is_mapped())
-    })
+    // `try_with`: also called from widget teardown, which may run while
+    // thread-locals are being destroyed at exit.
+    INSTANCES
+        .try_with(|v| {
+            v.borrow()
+                .iter()
+                .rev()
+                .filter_map(WeakViewport::upgrade)
+                .find(|vp| vp.area.is_mapped())
+        })
+        .ok()
+        .flatten()
 }
 
 /// Which features [`Viewport::show_features`] shows.
