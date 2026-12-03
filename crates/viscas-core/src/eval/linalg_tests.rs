@@ -39,7 +39,7 @@ cases! {
     inv_2x2: "inv([[1, 2], [3, 4]])" => "[[-2, 1], [3/2, -1/2]]";
     inv_times: "[[2, 1], [1, 1]] * inv([[2, 1], [1, 1]])" => "[[1, 0], [0, 1]]";
     inv_3x3_check: "M := [[1, 2, 0], [0, 1, 3], [2, 0, 1]]; M * inv(M)" => "[[1, 0, 0], [0, 1, 0], [0, 0, 1]]";
-    inv_symbolic: "inv([[a, 0], [0, b]])" => "[[1/a, 0], [0, 1/b]]";
+    inv_symbolic: "inv([[a, 0], [0, b]])" => "[[1/a, 0], [0, 1/b], a ≠ 0, b ≠ 0, \"singular when a = 0 or b = 0\"]";
     rank_full: "rank([[1, 2], [3, 4]])" => "2";
     rank_def: "rank([[1, 2, 3], [2, 4, 6], [1, 1, 1]])" => "2";
     rank_zero_row: "rank([[0, 0], [0, 0]])" => "0";
@@ -57,7 +57,7 @@ cases! {
     linsolve_unique: "linsolve([[2, 1], [1, 3]], [3, 5])" => "[4/5, 7/5]";
     linsolve_inconsistent: "linsolve([[1, 1], [1, 1]], [1, 2])" => "[]";
     linsolve_param: "linsolve([[1, 1]], [2])" => "[-t_1 + 2, t_1]";
-    linsolve_symbolic: "linsolve([[a, 1], [1, -1]], [1, 0])" => "[1/(a + 1), 1/(a + 1), a + 1 ≠ 0]";
+    linsolve_symbolic: "linsolve([[a, 1], [1, -1]], [1, 0])" => "[1/(a + 1), 1/(a + 1), a + 1 ≠ 0, \"singular when a + 1 = 0\"]";
     dot_vec: "dot([1, 2], [3, 4])" => "11";
     dot_symbolic: "dot([a, b], [a, b])" => "a^2 + b^2";
     cross_lists: "cross([1, 2, 3], [4, 5, 6])" => "[-3, 6, -3]";

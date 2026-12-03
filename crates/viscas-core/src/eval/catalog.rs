@@ -778,21 +778,33 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "inv",
         &["inv(A)"],
-        "inverse matrix (exact)",
-        &[("inv([[1, 2], [3, 4]])", "[[-2, 1], [3/2, -1/2]]")],
+        "inverse matrix (exact); symbolic pivots add conditions f ≠ 0 and a note when f = 0 makes the matrix singular",
+        &[
+            ("inv([[1, 2], [3, 4]])", "[[-2, 1], [3/2, -1/2]]"),
+            (
+                "inv([[a, 1], [1, 1]])",
+                "[[1/(a - 1), -1/(a - 1)], [-1/(a - 1), a/(a - 1)], a - 1 ≠ 0, \"singular when a - 1 = 0\"]",
+            ),
+        ],
         C::Matrices,
     ),
     cas(
         "rank",
         &["rank(A)"],
-        "rank",
-        &[("rank([[1, 2], [2, 4]])", "1")],
+        "rank; symbolic pivots add conditions f ≠ 0 and a note when f = 0 makes the matrix singular",
+        &[
+            ("rank([[1, 2], [2, 4]])", "1"),
+            (
+                "rank([[a, 1], [1, 1]])",
+                "[2, a - 1 ≠ 0, \"singular when a - 1 = 0\"]",
+            ),
+        ],
         C::Matrices,
     ),
     cas(
         "rref",
         &["rref(A)"],
-        "reduced row echelon form",
+        "reduced row echelon form; symbolic pivots add conditions f ≠ 0 and a note when f = 0 makes the matrix singular",
         &[("rref([[1, 2, 3], [4, 5, 6]])", "[[1, 0, -1], [0, 1, 2]]")],
         C::Matrices,
     ),
@@ -840,7 +852,7 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "eigenvectors",
         &["eigenvectors(A)"],
-        "[eigenvalue, multiplicity, [basis vectors]] for each eigenvalue",
+        "[eigenvalue, multiplicity, [basis vectors]] for each eigenvalue, then conditions f ≠ 0 assumed by symbolic pivots",
         &[(
             "eigenvectors([[2, 0], [0, 3]])",
             "[[2, 1, [[1, 0]]], [3, 1, [[0, 1]]]]",
@@ -850,8 +862,14 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "linsolve",
         &["linsolve(A, b)"],
-        "solution of A·x = b (parametric in t_1, t_2… when underdetermined, [] when inconsistent)",
-        &[("linsolve([[1, 1], [1, -1]], [3, 1])", "[2, 1]")],
+        "solution of A·x = b (parametric in t_1, t_2… when underdetermined, [] when inconsistent); symbolic pivots add conditions f ≠ 0 and a note when f = 0 makes the matrix singular",
+        &[
+            ("linsolve([[1, 1], [1, -1]], [3, 1])", "[2, 1]"),
+            (
+                "linsolve([[a, 1], [1, -1]], [1, 0])",
+                "[1/(a + 1), 1/(a + 1), a + 1 ≠ 0, \"singular when a + 1 = 0\"]",
+            ),
+        ],
         C::Matrices,
     ),
     cas(

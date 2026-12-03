@@ -147,25 +147,59 @@ fn la_err(e: String, span: Span) -> EvalError {
     EvalError::other(e, span)
 }
 
+/// The display format shared by every symbolic linear-algebra result
+/// that needed assumptions (`linsolve`, `inv`, `rref`, `rank`,
+/// `nullspace`, `eigenvectors`): the result's entries (or the result
+/// itself when it is a scalar), then the conditions `f ≠ 0`, then — when
+/// some of them make the matrix singular — a note `"singular when f = 0"`.
+fn with_conditions(
+    ev: &Evaluator<'_>,
+    v: Value,
+    conds: la::Conditions,
+    span: Span,
+) -> EvalResult<Value> {
+    if conds.is_empty() {
+        return Ok(v);
+    }
+    let mut items = match v {
+        Value::List(items) => items,
+        Value::Matrix(m) => (0..m.rows)
+            .map(|r| Value::List(m.row(r).iter().cloned().map(Value::Number).collect()))
+            .collect(),
+        other => vec![other],
+    };
+    for c in conds.assume {
+        items.push(sym_value(ev, c, span)?);
+    }
+    if !conds.singular.is_empty() {
+        let cases: Vec<String> = conds.singular.iter().map(|f| format!("{f} = 0")).collect();
+        items.push(Value::Str(format!("singular when {}", cases.join(" or "))));
+    }
+    Ok(Value::List(items))
+}
+
 pub(super) fn b_inv(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
     square(&m, span)?;
-    let i = la::inverse(&m)
+    let (i, conds) = la::inverse_full(&m)
         .map_err(|e| la_err(e, span))?
         .ok_or_else(|| EvalError::number(NumberError::Domain("the matrix is singular"), span))?;
-    from_mat(ev, i, span)
+    let v = from_mat(ev, i, span)?;
+    with_conditions(ev, v, conds, span)
 }
 
-pub(super) fn b_rank(_ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
+pub(super) fn b_rank(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
-    let r = la::rank(&m).map_err(|e| la_err(e, span))?;
-    Ok(Value::num(Number::from(r as u64)))
+    let (_, pivots, conds) = la::rref_conditions(&m).map_err(|e| la_err(e, span))?;
+    let r = Value::num(Number::from(pivots.len() as u64));
+    with_conditions(ev, r, conds, span)
 }
 
 pub(super) fn b_rref(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
-    let (r, _) = la::rref(&m).map_err(|e| la_err(e, span))?;
-    from_mat(ev, r, span)
+    let (r, _, conds) = la::rref_conditions(&m).map_err(|e| la_err(e, span))?;
+    let v = from_mat(ev, r, span)?;
+    with_conditions(ev, v, conds, span)
 }
 
 pub(super) fn b_trace(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
@@ -180,13 +214,14 @@ pub(super) fn b_nullspace(
     span: Span,
 ) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
-    let basis = la::nullspace(&m).map_err(|e| la_err(e, span))?;
-    Ok(Value::List(
+    let (basis, conds) = la::nullspace_full(&m).map_err(|e| la_err(e, span))?;
+    let v = Value::List(
         basis
             .into_iter()
             .map(|v| from_vec(ev, v, span))
             .collect::<EvalResult<_>>()?,
-    ))
+    );
+    with_conditions(ev, v, conds, span)
 }
 
 pub(super) fn b_identity(
@@ -257,7 +292,7 @@ pub(super) fn b_eigenvectors(
 ) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
     square(&m, span)?;
-    let res = la::eigenvectors(&m, ev.opts.complex).map_err(|e| la_err(e, span))?;
+    let (res, assume) = la::eigenvectors_full(&m, ev.opts.complex).map_err(|e| la_err(e, span))?;
     let mut out = Vec::with_capacity(res.len());
     for (l, mult, basis) in res {
         let vecs = basis
@@ -270,7 +305,11 @@ pub(super) fn b_eigenvectors(
             Value::List(vecs),
         ]));
     }
-    Ok(Value::List(out))
+    let conds = la::Conditions {
+        assume,
+        singular: Vec::new(),
+    };
+    with_conditions(ev, Value::List(out), conds, span)
 }
 
 pub(super) fn b_linsolve(
@@ -283,9 +322,12 @@ pub(super) fn b_linsolve(
     match la::linsolve(&a, &b).map_err(|e| la_err(e, span))? {
         // Conditions on symbolic pivots follow the solution (`a + 1 ≠ 0`).
         Some(sol) => {
-            let mut v = sol.x;
-            v.extend(sol.assumptions);
-            from_vec(ev, v, span)
+            let v = from_vec(ev, sol.x, span)?;
+            let conds = la::Conditions {
+                assume: sol.assumptions,
+                singular: sol.singular,
+            };
+            with_conditions(ev, v, conds, span)
         }
         None => Ok(Value::List(Vec::new())),
     }

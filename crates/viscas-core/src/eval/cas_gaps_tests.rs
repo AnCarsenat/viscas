@@ -141,3 +141,26 @@ fn power_series_symbolic_ratio() {
     assert!(l.contains("ln"), "{l}");
     assert_eq!(ev(&format!("simplify(subs({l}, x, 1/2))")), "ln(2)");
 }
+
+// ----- 3. side conditions of symbolic linear algebra -------------------------------
+
+cases! {
+    cond_inv: "inv([[a, 1], [1, 1]])" =>
+        "[[1/(a - 1), -1/(a - 1)], [-1/(a - 1), a/(a - 1)], a - 1 ≠ 0, \"singular when a - 1 = 0\"]";
+    cond_inv_general: "inv([[a, b], [c, d]])" =>
+        "[[d/(a·d - b·c), -b/(a·d - b·c)], [-c/(a·d - b·c), a/(a·d - b·c)], a·d - b·c ≠ 0, \"singular when a·d - b·c = 0\"]";
+    cond_rref: "rref([[a, 1], [1, 1]])" =>
+        "[[1, 0], [0, 1], a - 1 ≠ 0, \"singular when a - 1 = 0\"]";
+    cond_rank: "rank([[a, 1], [1, 1]])" => "[2, a - 1 ≠ 0, \"singular when a - 1 = 0\"]";
+    cond_rank_two_cases: "rank([[1, a], [a, 1]])" =>
+        "[2, a - 1 ≠ 0, a + 1 ≠ 0, \"singular when a - 1 = 0 or a + 1 = 0\"]";
+    cond_rank_degenerate: "rank([[a, 0], [0, 0]])" => "[1, a ≠ 0]";
+    cond_linsolve: "linsolve([[a, 1], [1, 1]], [1, 2])" =>
+        "[-1/(a - 1), (2a - 1)/(a - 1), a - 1 ≠ 0, \"singular when a - 1 = 0\"]";
+    cond_nullspace: "nullspace([[a, 1], [1, 1]])" => "[a - 1 ≠ 0, \"singular when a - 1 = 0\"]";
+    cond_eigenvectors: "eigenvectors([[a, 1], [0, b]])" =>
+        "[[a, 1, [[1, 0]]], [b, 1, [[-1/(a - b), 1]]], a - b ≠ 0]";
+    cond_numeric_unchanged: "inv([[1, 2], [3, 4]])" => "[[-2, 1], [3/2, -1/2]]";
+    cond_constant_pivot_unchanged: "rank([[1, a], [2, 2a]])" => "1";
+    cond_det_plain: "det([[a, 1], [1, 1]])" => "a - 1";
+}
