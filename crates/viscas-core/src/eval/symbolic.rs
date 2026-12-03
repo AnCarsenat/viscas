@@ -461,6 +461,10 @@ pub(super) fn b_coeffs(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> 
 
 pub(super) fn b_degree(_ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
     let s = arg_sym(first(&args), span)?;
+    // The zero polynomial has no degree.
+    if s.is_exact_zero() {
+        return Ok(Value::Undefined);
+    }
     if s.is_constant() && args.len() == 1 {
         return Ok(Value::num(Number::zero()));
     }
@@ -644,7 +648,13 @@ fn solve_system(
         .map(|s| {
             Value::List(
                 s.into_iter()
-                    .map(|(v, e)| Value::Expr(SymValue::new(Sym::eq(Sym::var(&v), e))))
+                    .map(|(v, e)| {
+                        if v == cs::ASSUME {
+                            Value::Expr(SymValue::new(e))
+                        } else {
+                            Value::Expr(SymValue::new(Sym::eq(Sym::var(&v), e)))
+                        }
+                    })
                     .collect(),
             )
         })
@@ -713,9 +723,15 @@ pub(super) fn b_subs(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> Ev
             ));
         }
     };
+    // Simultaneous substitution: first every variable → a fresh
+    // placeholder, then placeholders → values (`subs(x + y, [x = y, y = 1])`
+    // is `y + 1`).
     let mut r = e;
-    for (v, val) in &pairs {
-        r = r.subs(v, val);
+    for (i, (v, _)) in pairs.iter().enumerate() {
+        r = r.subs(v, &Sym::var(&format!("\u{1}subs{i}")));
+    }
+    for (i, (_, val)) in pairs.iter().enumerate() {
+        r = r.subs(&format!("\u{1}subs{i}"), val);
     }
     ev.sym_result(r, false, span)
 }
