@@ -302,3 +302,50 @@ fn product_call_in_plots() {
     let f = compile_plot_fn(&e, &["x"], &Env::new(), &EvalOptions::default()).expect("compiles");
     assert!((f.eval(&[2.0]) - 18.0).abs() < 1e-12);
 }
+
+// ----- review of #34 ------------------------------------------------------------------
+
+#[test]
+fn zeta_at_float_zero() {
+    let mut s = Session::new();
+    s.opts.float64 = true;
+    let v = s.eval("zeta(0.0)").expect("float64 zeta(0)").to_string();
+    assert!(v.contains("-0.5"), "{v}");
+    let prec = crate::number::Precision::digits(50);
+    let zero = crate::number::Number::Float(crate::number::BigFloat::zero(prec.bits()));
+    let v = zero.zeta(prec).expect("precise zeta(0)");
+    assert_eq!(v.to_f64(), -0.5);
+    let e = crate::syntax::parse_expr("zeta(x)").expect("parses");
+    let f = compile_plot_fn(&e, &["x"], &Env::new(), &EvalOptions::default()).expect("compiles");
+    assert_eq!(f.eval(&[0.0]), -0.5);
+    assert!((f.eval(&[-1.0]) + 1.0 / 12.0).abs() < 1e-12);
+}
+
+#[test]
+fn limit_at_isolated_domain_point() {
+    // √(−x²) is defined only at x = 0.
+    assert_eq!(ev("limit(√(-x^2), x, 0)"), "0");
+}
+
+#[test]
+fn solve_through_function_value() {
+    assert_eq!(
+        ev("s := solve; res := s(x/x > 0, x); res"),
+        "[x < 0, x > 0]"
+    );
+    // A failed call leaves no stale domain behind.
+    let mut s = Session::new();
+    assert!(s.eval("solve(x/x = 1, x, 1, 2, 3)").is_err());
+    assert_eq!(
+        s.eval("solve(x^2 = 4, x)").expect("solve").to_string(),
+        "[-2, 2]"
+    );
+}
+
+#[test]
+fn integrate_large_coefficients_verified() {
+    assert_eq!(ev("integrate(10^12 x^3, x)"), "250000000000x^4");
+    assert_eq!(ev("integrate(a x^2, x)"), "a·x^3/3");
+    // Defined only for |x| < 1/10: enough sample points still check it.
+    assert_eq!(ev("integrate(1/√(1 - 100x^2), x)"), "asin(10x)/10");
+}

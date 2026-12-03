@@ -596,7 +596,7 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
     if p.deg() == 0 {
         return out;
     }
-    let (_, facs) = p.factor();
+    let (_, facs) = p.factor_checked();
     if facs.len() > 1 || facs.first().is_some_and(|f| f.1 > 1) {
         record("factor", || {
             let x = Sym::var("x");
@@ -604,7 +604,7 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
                 p.to_sym(&x),
                 Sym::raw_mul(
                     facs.iter()
-                        .map(|(f, m)| {
+                        .map(|(f, m, _)| {
                             if *m == 1 {
                                 f.to_sym(&x)
                             } else {
@@ -616,8 +616,16 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
             )
         });
     }
-    for (f, m) in facs {
-        for r in irreducible_roots(&f, complex) {
+    for (f, m, proven) in facs {
+        // A factor whose factorization search was cut short by a budget
+        // may still be reducible: numeric roots (≈) unless the degree-≤3
+        // formulas apply (valid for any cubic).
+        let roots = if proven || f.deg() <= 3 {
+            irreducible_roots(&f, complex)
+        } else {
+            numeric_roots(&f, complex)
+        };
+        for r in roots {
             out.push((r, m));
         }
     }

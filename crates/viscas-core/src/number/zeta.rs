@@ -35,6 +35,10 @@ pub(crate) fn zeta_f64(s: f64) -> f64 {
     if s == 1.0 {
         return f64::NAN;
     }
+    if s == 0.0 {
+        // The reflection formula would multiply sin(0) by the pole ζ(1).
+        return -0.5;
+    }
     if s < 0.5 {
         if s.fract() == 0.0 && s < 0.0 && (s / 2.0).fract() == 0.0 {
             return 0.0;
@@ -83,6 +87,10 @@ impl BigFloat {
         let one = BigFloat::one(wp);
         if s.cmp_value(&one) == std::cmp::Ordering::Equal {
             return Err(NumberError::Domain("zeta pole at 1"));
+        }
+        if s.is_zero() {
+            // ζ(0) = −1/2 (the reflection formula would meet the pole ζ(1)).
+            return Ok(BigFloat::from_ratio(&(-1).into(), &2.into(), prec));
         }
         let half = BigFloat::from_ratio(&1.into(), &2.into(), wp);
         if s.cmp_value(&half) == std::cmp::Ordering::Less {

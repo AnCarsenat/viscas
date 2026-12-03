@@ -19,8 +19,9 @@ use super::poly::Poly;
 const MAX_DEGREE: usize = 64;
 /// Largest number of modular factors recombined.
 const MAX_MODULAR_FACTORS: usize = 16;
-/// Largest number of subsets tried during recombination.
-const MAX_SUBSETS: u64 = 1 << 16;
+/// Largest number of subsets tried during recombination (each costs a
+/// constant-term check, the survivors a product and a trial division).
+const MAX_SUBSETS: u64 = 4096;
 
 type Fp = Vec<u64>;
 
@@ -469,6 +470,21 @@ fn recombine(f: &Poly, lc: &BigInt, mut lifted: Vec<Zp>, m: &BigInt) -> Option<V
             if tries > MAX_SUBSETS || interrupted() {
                 return None;
             }
+            // Cheap prefilter: the constant term of lc·∏ h_i must divide
+            // lc·f(0) (no polynomial product or trial division needed).
+            let mut c0 = rest_lc.clone();
+            for &i in &idx {
+                c0 = (c0 * lifted[i].first().cloned().unwrap_or_default()).mod_floor(m);
+            }
+            let c0 = symmetric(&[c0], m).pop().unwrap_or_default();
+            let f0 = &rest_lc * int_coeffs(&rest)?.first()?.clone();
+            let plausible = c0.is_zero() || f0.is_zero() || (&f0 % &c0).is_zero();
+            if !plausible {
+                if !next_combination(&mut idx, r) {
+                    break;
+                }
+                continue;
+            }
             let mut g: Zp = vec![rest_lc.clone()];
             for &i in &idx {
                 g = zmul(&g, &lifted[i], m);
@@ -557,6 +573,29 @@ mod tests {
         // x^4 − 10x^2 + 1 is irreducible over ℚ but splits modulo every prime.
         let f = p(&[1, 0, -10, 0, 1]);
         assert_eq!(factor_zassenhaus(&f).expect("ok"), vec![f]);
+    }
+
+    #[test]
+    fn completeness_is_flagged() {
+        // Proven: every factor of a degree-13 product.
+        let fs = [
+            p(&[1, 0, -10, 0, 1]),
+            p(&[1, 1, 0, 0, 1]),
+            p(&[-1, -1, 0, 0, 0, 1]),
+        ];
+        let (_, got) = product(&fs).factor_checked();
+        assert!(got.iter().all(|f| f.2), "{got:?}");
+        // Beyond every method's limit: returned whole, not claimed irreducible.
+        let mut c = vec![0i64; 71];
+        c[0] = -3;
+        c[1] = 1;
+        c[70] = 1;
+        let (_, got) = p(&c).factor_checked();
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].2);
+        // Its roots are then numeric.
+        let roots = super::super::solve::poly_roots(&p(&c), false);
+        assert!(roots.iter().all(|(r, _)| r.is_num()), "{roots:?}");
     }
 
     #[test]

@@ -36,23 +36,60 @@ pub fn integrate(e: &Sym, x: &str) -> Option<Sym> {
     Some(r)
 }
 
-/// Checks `F' = f` numerically at sample points where both are finite
-/// (expressions with other free symbols cannot be checked and pass).
+/// Checks `F' = f` numerically: at least three sample points where both
+/// sides are finite must agree, within a tolerance relative to the
+/// magnitudes of their terms. Other symbols get fixed positive values.
+/// Anything that cannot be checked is rejected.
 fn derivative_matches(big_f: &Sym, f: &Sym, x: &str) -> bool {
     use super::approx::eval_f64;
     let Ok(d) = diff(big_f, x) else {
-        return true;
+        return false;
     };
-    for t in [0.37, 0.81, 1.43, 2.71, -0.53, -1.29, 4.1, -3.3] {
-        let (a, b) = (eval_f64(&d, x, t), eval_f64(f, x, t));
+    // Parameters → distinct positive values.
+    let mut vars: Vec<String> = d.free_vars().into_iter().collect();
+    for v in f.free_vars() {
+        if !vars.contains(&v) {
+            vars.push(v);
+        }
+    }
+    let (mut d, mut f) = (d, f.clone());
+    for (k, v) in vars.iter().filter(|v| *v != x).enumerate() {
+        let val = Sym::rat(137 + 61 * k as i64, 100);
+        d = d.subs(v, &val);
+        f = f.subs(v, &val);
+    }
+    let scale = |e: &Sym, t: f64| -> f64 {
+        e.terms()
+            .iter()
+            .map(|term| eval_f64(term, x, t).abs())
+            .filter(|v| v.is_finite())
+            .sum::<f64>()
+    };
+    const POINTS: [f64; 24] = [
+        0.37, 0.81, 1.43, 2.71, -0.53, -1.29, 4.1, -3.3, 0.13, 0.59, -0.21, 1.07, 1.9, 3.6, 7.3,
+        -0.77, 0.031, -0.047, 0.012, 0.91, 12.5, -9.1, 0.0071, 25.3,
+    ];
+    let mut checked = 0;
+    for t in POINTS {
+        let (a, b) = (eval_f64(&d, x, t), eval_f64(&f, x, t));
         if !a.is_finite() || !b.is_finite() {
             continue;
         }
-        if (a - b).abs() > 1e-7 * a.abs().max(b.abs()).max(1.0) {
+        let tol = 1e-7
+            * a.abs()
+                .max(b.abs())
+                .max(scale(&d, t))
+                .max(scale(&f, t))
+                .max(1.0);
+        if (a - b).abs() > tol {
             return false;
         }
+        checked += 1;
+        if checked >= 6 {
+            break;
+        }
     }
-    true
+    checked >= 3
 }
 
 fn tidy(r: &Sym) -> Sym {

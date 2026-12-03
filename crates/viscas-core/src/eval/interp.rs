@@ -1147,8 +1147,14 @@ impl<'a> Evaluator<'a> {
             if b.name == "steps" {
                 return self.eval_steps(args, span);
             }
-            let argv = self.eval_symbolic_args(b, args)?;
-            return self.call_function(f, argv, span);
+            // The domain recorded for this call is consumed by the
+            // builtin; it never outlives the call (errors included).
+            self.pending_domain = None;
+            let r = self
+                .eval_symbolic_args(b, args)
+                .and_then(|argv| self.call_function(f, argv, span));
+            self.pending_domain = None;
+            return r;
         }
         let argv = self.eval_args(args)?;
         match v {

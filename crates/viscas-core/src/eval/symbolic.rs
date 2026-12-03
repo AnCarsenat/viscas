@@ -982,11 +982,32 @@ pub(super) fn b_limit(_ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> 
     let dir = if _ev.opts.complex {
         dir
     } else {
-        domain_direction(&conds, &x, &point, dir, span)?
+        match domain_direction(&conds, &x, &point, dir, span) {
+            Err(e) if e.message == ISOLATED => {
+                let crate::cas::Point::Finite(a) = &point else {
+                    unreachable!("finite point")
+                };
+                let v = cas::simplify(&f.subs(&x, a));
+                if v.has_undefined() || !v.is_constant() {
+                    return Err(EvalError::other(
+                        format!(
+                            "{x} = {a} is an isolated point of the domain; the expression has no limit there"
+                        ),
+                        span,
+                    ));
+                }
+                return _ev.sym_result(v, true, span);
+            }
+            r => r?,
+        }
     };
     let r = limit(&f, &x, &point, dir).map_err(|e| EvalError::other(e.0, span))?;
     Ok(Value::sym(r.to_sym()))
 }
+
+/// Marker error of [`domain_direction`]: the point is in the domain but
+/// has no neighbourhood in it.
+const ISOLATED: &str = "\u{1}isolated point";
 
 /// The side(s) of a finite limit point inside the domain of the original
 /// expression: a two-sided limit becomes one-sided at a domain boundary
@@ -1025,6 +1046,8 @@ fn domain_direction(
         Dir::Both if left && right => Ok(Dir::Both),
         Dir::Both if right => Ok(Dir::Plus),
         Dir::Both if left => Ok(Dir::Minus),
+        // An isolated point of the domain (√(−x²) at 0): the value there.
+        Dir::Both if cs::domain_holds_at(conds, x, t) => Err(EvalError::other(ISOLATED, span)),
         Dir::Both => outside("near"),
         Dir::Plus if !right => outside("to the right of"),
         Dir::Minus if !left => outside("to the left of"),
