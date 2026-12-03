@@ -717,6 +717,8 @@ static CATALOG: &[FnDoc] = &[
                 ("integrate(x^2, x)", "x^3/3"),
                 ("integrate(x e^x, x)", "e^x·(x - 1)"),
                 ("integrate(1/(1 + x^2), x, 0, 1)", "π/4"),
+                ("integrate(1/(x^2 + 1)^2, x)", "atan(x)/2 + x/(2(x^2 + 1))"),
+                ("integrate(1/√(x^2 + 2x + 2), x)", "asinh(x + 1)"),
                 ("integrate(e^(-x), x, 0, ∞)", "1"),
             ],
             C::Calculus,

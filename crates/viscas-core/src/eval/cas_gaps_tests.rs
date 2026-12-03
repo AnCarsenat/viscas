@@ -225,3 +225,47 @@ fn eigenvalues_6x6_exact() {
         .to_string();
     assert_eq!(check, "[true, true, true, true, true, true]", "{r}");
 }
+
+// ----- 5. more antiderivatives -------------------------------------------------------
+
+cases! {
+    int_quadratic_squared: "integrate(1/(x^2 + 1)^2, x)" => "atan(x)/2 + x/(2(x^2 + 1))";
+    int_quadratic_cubed: "integrate(1/(x^2 + 1)^3, x)" =>
+        "3atan(x)/8 + 3x/(8(x^2 + 1)) + x/(4(x^2 + 1)^2)";
+    int_quadratic_shifted_squared: "integrate(1/(x^2 + 2x + 2)^2, x)" =>
+        "atan(x + 1)/2 + (x + 1)/(2(x^2 + 2x + 2))";
+    int_definite_quadratic_squared: "∫(0, 1) 1/(x^2 + 1)^2 dx" => "π/8 + 1/4";
+    int_inv_sqrt_linear_term: "integrate(1/√(x^2 + 2x + 2), x)" => "asinh(x + 1)";
+    int_inv_sqrt_concave: "integrate(1/√(-x^2 + 2x + 3), x)" => "asin(x/2 - 1/2)";
+    int_inv_sqrt_acosh: "integrate(1/√(x^2 + 4x + 3), x)" => "acosh(x + 2)";
+    int_sqrt_linear_term: "integrate(√(x^2 + 2x + 2), x)" =>
+        "(x + 1)·√(x^2 + 2x + 2)/2 + asinh(x + 1)/2";
+    int_linear_over_sqrt: "integrate(x/√(x^2 + 2x + 2), x)" => "√(x^2 + 2x + 2) - asinh(x + 1)";
+    int_linear_over_quadratic: "integrate(x/(x^2 + 2x + 5), x)" =>
+        "-atan(x/2 + 1/2)/2 + ln(|x^2 + 2x + 5|)/2";
+}
+
+/// Every new antiderivative differentiates back to the integrand
+/// (numerically, at several points).
+#[test]
+fn new_antiderivatives_verified() {
+    for f in [
+        "1/(x^2 + 1)^2",
+        "1/(x^2 + 1)^3",
+        "(3x + 1)/(x^2 + x + 1)^2",
+        "x^3/(x^2 + 1)^2",
+        "1/((x^2 + 1)^2·(x - 1))",
+        "1/(x·(x^2 + 1)^2)",
+        "1/√(x^2 + 2x + 2)",
+        "1/√(-x^2 + 2x + 3)",
+        "√(x^2 + 2x + 2)",
+        "√(-x^2 + 2x + 3)",
+        "(2x + 3)/√(4x - x^2)",
+    ] {
+        let check = ev(&format!(
+            "F := integrate({f}, x); g := expand(diff(F, x) - ({f})); \
+             [abs(num(subs(g, x, t))) < 10^-9 for t = [0.3, 0.7, 1.4]]"
+        ));
+        assert_eq!(check, "[true, true, true]", "{f}");
+    }
+}

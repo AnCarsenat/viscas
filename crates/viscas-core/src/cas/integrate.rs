@@ -2,12 +2,15 @@
 //!
 //! Strategy, in order: linearity and constant factors; the table of
 //! elementary antiderivatives (also for linear arguments `f(ax + b)`);
-//! rational functions by partial fractions (logs and arctangents);
+//! rational functions by partial fractions (logs, arctangents, and a
+//! Hermite-style reduction for powers of irreducible quadratics);
+//! `√(ax² + bx + c)`, `1/√(…)` and `(px + q)/√(…)` by completing the
+//! square;
 //! substitution `u = g(x)` when the integrand is `h(u)·u'`; integration
 //! by parts for `P(x)·{e^x, sin, cos, sinh, cosh}` and
 //! `P(x)·{ln, atan, asin, acos}`; power reduction of trig products.
-//! The result has no constant of integration. Every result can be
-//! checked by differentiation (the tests do).
+//! The result has no constant of integration. Every result is checked
+//! by differentiation at sample points before it is returned.
 
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
@@ -26,8 +29,30 @@ pub fn integrate(e: &Sym, x: &str) -> Option<Sym> {
     BUDGET.with(|b| b.set(0));
     let r = int_rec(e, x, 0)?;
     let r = tidy(&r);
+    if !derivative_matches(&r, e, x) {
+        return None;
+    }
     record("antiderivative", || (e.clone(), r.clone()));
     Some(r)
+}
+
+/// Checks `F' = f` numerically at sample points where both are finite
+/// (expressions with other free symbols cannot be checked and pass).
+fn derivative_matches(big_f: &Sym, f: &Sym, x: &str) -> bool {
+    use super::approx::eval_f64;
+    let Ok(d) = diff(big_f, x) else {
+        return true;
+    };
+    for t in [0.37, 0.81, 1.43, 2.71, -0.53, -1.29, 4.1, -3.3] {
+        let (a, b) = (eval_f64(&d, x, t), eval_f64(f, x, t));
+        if !a.is_finite() || !b.is_finite() {
+            continue;
+        }
+        if (a - b).abs() > 1e-7 * a.abs().max(b.abs()).max(1.0) {
+            return false;
+        }
+    }
+    true
 }
 
 fn tidy(r: &Sym) -> Sym {
@@ -101,6 +126,9 @@ fn int_rec(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
     }
     if let Some(r) = sqrt_quadratic(e, x) {
         record("trigonometric substitution", || (e.clone(), r.clone()));
+        return Some(r);
+    }
+    if let Some(r) = linear_over_sqrt_quadratic(e, x) {
         return Some(r);
     }
     if let Some(r) = rational(e, x) {
@@ -233,6 +261,9 @@ fn rational(e: &Sym, x: &str) -> Option<Sym> {
 /// `∫ A/(x − r)^k` and `∫ (Bx + C)/(x² + px + q)`.
 fn partial_term(t: &Sym, x: &str) -> Option<Sym> {
     let (n, d) = numer_denom(t);
+    // Constant factors of the denominator go to the numerator.
+    let (dk, dv): (Vec<Sym>, Vec<Sym>) = d.factors().into_iter().partition(|f| !f.has_var(x));
+    let (n, d) = (expand(&(n / Sym::mul(dk))), Sym::mul(dv));
     let pn = Poly::from_sym(&expand(&n), x)?;
     // d = f^k with f irreducible.
     let (base, k) = match d.node() {
@@ -286,25 +317,116 @@ fn partial_term(t: &Sym, x: &str) -> Option<Sym> {
             }
             Some(Sym::add(out))
         }
+        2 => {
+            // (Bx + C)/f^k, f = a x² + b x + c irreducible, k ≥ 2:
+            // B/(2a)·f^(1−k)/(1−k) + (C − B b/(2a))·I_k with the reduction
+            // I_k = (2ax + b)/((k−1)Δ f^(k−1)) + 2(2k−3)a/((k−1)Δ)·I_(k−1),
+            // Δ = 4ac − b² > 0 (Hermite reduction for one quadratic).
+            let (a, b, c) = (
+                base_poly.c[2].clone(),
+                base_poly.c[1].clone(),
+                base_poly.c[0].clone(),
+            );
+            let q = |n: i64| BigRational::from_integer(n.into());
+            let delta = q(4) * &a * &c - &b * &b;
+            if !delta.is_positive() || !(2..=12).contains(&k) {
+                return None;
+            }
+            let (bb, cc) = (pn.coeff(1), pn.coeff(0));
+            let log_coef = &bb / (q(2) * &a);
+            let rest = &cc - &bb * &b / (q(2) * &a);
+            let lin = Sym::ratio(q(2) * &a) * &xv + Sym::ratio(b.clone());
+            let s = Sym::ratio(delta.clone()).sqrt();
+            let mut ik = Sym::int(2) / &s * (&lin / &s).apply(Func::Atan);
+            for j in 2..=k {
+                let jj = q(j - 1);
+                ik = &lin / (Sym::ratio(&jj * &delta) * fsym.powi(j - 1))
+                    + Sym::ratio(q(2) * q(2 * j - 3) * &a / (&jj * &delta)) * ik;
+            }
+            let mut out = Vec::new();
+            if !log_coef.is_zero() {
+                out.push(Sym::ratio(log_coef) * fsym.powi(1 - k) / Sym::int(1 - k));
+            }
+            if !rest.is_zero() {
+                out.push(Sym::ratio(rest) * ik);
+            }
+            record("reduction for powers of a quadratic (Hermite)", || {
+                (t.clone(), Sym::add(out.clone()))
+            });
+            Some(Sym::add(out))
+        }
         _ => None,
     }
 }
 
-/// `∫ 1/√(a x² + b x + c)` → asin / asinh / acosh forms (b = 0 only).
+/// `a x² + b x + c = a (x + h)² + k` with rational coefficients:
+/// `(a, h, k)`.
+fn complete_square(q: &Sym, x: &str) -> Option<(BigRational, BigRational, BigRational)> {
+    let c = sym_coeffs(&expand(q), x)?;
+    if c.len() != 3 {
+        return None;
+    }
+    let (a, b, k0) = (
+        c[2].as_rational()?,
+        c[1].as_rational()?,
+        c[0].as_rational()?,
+    );
+    if a.is_zero() {
+        return None;
+    }
+    let two = BigRational::from_integer(2.into());
+    let h = &b / (&two * &a);
+    let k = &k0 - &a * &h * &h;
+    Some((a, h, k))
+}
+
+/// `∫ (p x + q)/√(a x² + b x + c) = (p/a)·√(…) + (q − p b/(2a))·∫ 1/√(…)`.
+fn linear_over_sqrt_quadratic(e: &Sym, x: &str) -> Option<Sym> {
+    let mut lin = Vec::new();
+    let mut root = None;
+    for f in e.factors() {
+        let (b, n) = f.base_exp();
+        if n.as_rational() == Some(BigRational::new((-1).into(), 2.into())) && b.has_var(x) {
+            if root.replace(b).is_some() {
+                return None;
+            }
+        } else {
+            lin.push(f);
+        }
+    }
+    let quad = root?;
+    let l = Sym::mul(lin);
+    let lc = sym_coeffs(&expand(&l), x)?;
+    if lc.len() != 2 {
+        return None;
+    }
+    let (p, q0) = (lc[1].as_rational()?, lc[0].as_rational()?);
+    let (a, h, _) = complete_square(&quad, x)?;
+    // q − p b/(2a) with b = 2 a h
+    let rest = &q0 - &p * &h;
+    let mut out = vec![Sym::ratio(&p / &a) * quad.sqrt()];
+    if !rest.is_zero() {
+        out.push(Sym::ratio(rest) * inverse_sqrt_quadratic(&quad.sqrt().recip(), x)?);
+    }
+    let r = Sym::add(out);
+    record("linear over the root of a quadratic", || {
+        (e.clone(), r.clone())
+    });
+    Some(r)
+}
+
+/// `∫ 1/√(a x² + b x + c)` → asin / asinh / acosh forms of the completed
+/// square `a (x + h)² + k`.
 fn inverse_sqrt_quadratic(e: &Sym, x: &str) -> Option<Sym> {
     let (b, n) = e.base_exp();
     if n.as_rational()? != BigRational::new((-1).into(), 2.into()) {
         return None;
     }
-    let c = sym_coeffs(&expand(&b), x)?;
-    if c.len() != 3 || !c[1].is_exact_zero() {
+    let (a, h, k) = complete_square(&b, x)?;
+    if k.is_zero() {
         return None;
     }
-    let (a, k) = (c[2].as_rational()?, c[0].as_rational()?);
-    if a.is_zero() || k.is_zero() {
-        return None;
-    }
-    let xv = Sym::var(x);
+    let xv = Sym::var(x) + Sym::ratio(h);
     let sa = Sym::ratio(a.abs()).sqrt();
     let sk = Sym::ratio(k.abs()).sqrt();
     let t = &sa * &xv / &sk;
@@ -362,15 +484,12 @@ fn sqrt_quadratic(e: &Sym, x: &str) -> Option<Sym> {
     if n.as_rational()? != BigRational::new(1.into(), 2.into()) {
         return None;
     }
-    let c = sym_coeffs(&expand(&b), x)?;
-    if c.len() != 3 || !c[1].is_exact_zero() {
+    // Completed square a (x + h)² + k: the forms below in x + h.
+    let (a, h, k) = complete_square(&b, x)?;
+    if k.is_zero() {
         return None;
     }
-    let (a, k) = (c[2].as_rational()?, c[0].as_rational()?);
-    if a.is_zero() || k.is_zero() {
-        return None;
-    }
-    let xv = Sym::var(x);
+    let xv = Sym::var(x) + Sym::ratio(h);
     let root = rest[0].clone();
     // u = √|a|·x, so √(k + a x²) = √(k ± u²); ∫ dx = (1/√|a|) ∫ du.
     let sa = Sym::ratio(a.abs()).sqrt();
