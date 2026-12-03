@@ -240,3 +240,75 @@ solve_cases! {
     sv_exp_sub: "e^(2x) - 5e^x + 6 == 0", 2;
     sv_log_sub: "ln(x)^2 - 3*ln(x) + 2 == 0", 2;
 }
+
+// ----- review verification list ---------------------------------------------------
+
+/// The printed form re-parses to the same expression (√, ∛, implicit
+/// products, powers of roots, negative coefficients).
+#[test]
+fn printer_parser_round_trip() {
+    for src in [
+        "sqrt(2)",
+        "sqrt(2)/2",
+        "2*sqrt(3)*x",
+        "16^(1/3)",
+        "-(2^(1/3))",
+        "3^(1/4)",
+        "sqrt(x)",
+        "x^(1/3)",
+        "(x + 1)^(1/2)",
+        "(x + 1)^(1/3)",
+        "2*x*y",
+        "a*b*sin(x)",
+        "2*pi*x",
+        "sqrt(2)*pi",
+        "x^2*y^3",
+        "(x + 1)*(x - 1)",
+        "-x*y",
+        "x/(y*z)",
+        "e^(2*x)",
+        "sqrt(2)*sqrt(x)",
+        "1/sqrt(x + 1)",
+        "x*sqrt(2)/3",
+        "sin(x)^2*cos(x)",
+        "abs(x - 1)*x",
+    ] {
+        let e = p(src);
+        let text = e.to_string();
+        let back = parse_sym(&text).unwrap_or_else(|err| panic!("{src} → `{text}`: {err}"));
+        assert_eq!(back, e, "{src} → `{text}` → `{back}`");
+    }
+}
+
+/// Deeply nested expressions stop at [`MAX_SYM_DEPTH`] (undefined)
+/// instead of overflowing the stack; up to that depth every algorithm
+/// works in a default 2 MiB test thread (debug build).
+#[test]
+fn deep_nesting_does_not_overflow() {
+    let mut e = Sym::var("x");
+    for _ in 0..5000 {
+        e = Sym::func(Func::Sin, e);
+    }
+    assert!(e.is_undefined());
+    let mut e = Sym::var("x");
+    for _ in 1..super::expr::MAX_SYM_DEPTH - 2 {
+        e = Sym::func(Func::Sin, e);
+    }
+    assert!(!e.is_undefined());
+    let v = approx_f64(&e.subs("x", &Sym::rat(1, 2))).unwrap();
+    assert!(v > 0.0 && v < 0.2, "{v}");
+    assert!(e.to_string().starts_with("sin(sin("));
+    let _ = simplify(&e);
+    let _ = expand(&e);
+    let _ = cancel(&e);
+    assert!(diff(&e, "x").is_ok());
+}
+
+#[test]
+fn expand_trinomial_power_is_fast() {
+    let t = std::time::Instant::now();
+    let e = expand(&p("(x + y + z)^20"));
+    // C(22, 2) = 231 monomials.
+    assert_eq!(e.terms().len(), 231);
+    assert!(t.elapsed().as_secs_f64() < 10.0, "{:?}", t.elapsed());
+}

@@ -83,7 +83,9 @@ impl Evaluator<'_> {
     pub(crate) fn sym_result(&self, s: Sym, inputs_real: bool, span: Span) -> EvalResult<Value> {
         if s.has_undefined() {
             return Err(EvalError::number(
-                NumberError::Domain("undefined result (division by zero or a pole)"),
+                NumberError::Domain(
+                    "undefined result (division by zero, a pole, or a too deeply nested expression)",
+                ),
                 span,
             ));
         }

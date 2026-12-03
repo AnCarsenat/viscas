@@ -167,9 +167,20 @@ pub enum Node {
     Undefined,
 }
 
-/// A symbolic expression: a cheap-to-clone shared [`Node`].
+/// A symbolic expression: a cheap-to-clone shared [`Node`] (with its
+/// cached tree depth).
 #[derive(Clone)]
-pub struct Sym(Arc<Node>);
+pub struct Sym(Arc<Inner>);
+
+struct Inner {
+    node: Node,
+    depth: u32,
+}
+
+/// Maximum depth of an expression tree. Every CAS algorithm recurses over
+/// the tree, so deeper expressions (`sin(sin(…))` built in a loop) become
+/// [`Node::Undefined`] instead of overflowing the stack.
+pub const MAX_SYM_DEPTH: u32 = 400;
 
 impl fmt::Debug for Sym {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -198,11 +209,33 @@ fn big(n: i64) -> BigInt {
 
 impl Sym {
     fn new(n: Node) -> Sym {
-        Sym(Arc::new(n))
+        let sub = match &n {
+            Node::Add(v) | Node::Mul(v) | Node::Rel(v, _) => {
+                v.iter().map(Sym::depth).max().unwrap_or(0)
+            }
+            Node::Pow(b, e) => b.depth().max(e.depth()),
+            Node::Fn(_, a) => a.depth(),
+            _ => 0,
+        };
+        if sub >= MAX_SYM_DEPTH {
+            return Sym(Arc::new(Inner {
+                node: Node::Undefined,
+                depth: 1,
+            }));
+        }
+        Sym(Arc::new(Inner {
+            node: n,
+            depth: sub + 1,
+        }))
     }
 
     pub fn node(&self) -> &Node {
-        &self.0
+        &self.0.node
+    }
+
+    /// Depth of the expression tree (an atom has depth 1).
+    pub fn depth(&self) -> u32 {
+        self.0.depth
     }
 
     pub fn ptr_eq(&self, other: &Sym) -> bool {
