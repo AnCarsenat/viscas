@@ -247,3 +247,51 @@ fn classify_cas_call_has_no_free_vars() {
     assert!(info.free_vars.is_empty(), "{:?}", info.free_vars);
     assert_eq!(info.kind, StatementKind::Expression);
 }
+
+// ----- regressions from the PR #30 review -----------------------------------
+
+#[test]
+fn review_surd_merge_keeps_sign_of_negative_bases() {
+    // (-2)^(1/4)·(-3)^(1/4) = i·6^(1/4) (principal roots), not 6^(1/4).
+    let s = crate::cas::convert::parse_sym("(-2)^(1/4) * (-3)^(1/4)").unwrap();
+    let v = crate::cas::approx(&s, crate::number::Precision::digits(20)).unwrap();
+    let (re, im) = v.to_complex_f64();
+    let m = 6f64.powf(0.25);
+    assert!(re.abs() < 1e-12 && (im - m).abs() < 1e-12, "{s} = {v}");
+    assert_eq!(ev("sqrt(2) sqrt(3)"), "√6");
+}
+
+#[test]
+fn review_even_rational_power_has_both_roots() {
+    assert_eq!(ev("solve(x^(2/3) = 4, x)"), "[-8, 8]");
+}
+
+#[test]
+fn review_inequality_excludes_cancelled_pole() {
+    assert_eq!(ev("solve((x^2 - 1)/(x - 1) > 0, x)"), "[-1 < x < 1, x > 1]");
+}
+
+#[test]
+fn review_subs_is_simultaneous() {
+    assert_eq!(ev("subs(x + y, [x = y, y = 1])"), "y + 1");
+    assert_eq!(ev("subs(x - y, [x = y, y = x])"), "-x + y");
+}
+
+#[test]
+fn review_periodic_system_is_not_empty() {
+    let r = ev("solve([sin(x) = 0, x + y = 1], [x, y])");
+    assert_ne!(r, "[]");
+    assert!(r.contains('k'), "{r}");
+}
+
+#[test]
+fn review_parametric_linear_system_states_assumption() {
+    let r = ev("solve([a x + y = 1, x + y = 2], [x, y])");
+    assert!(r.contains('≠'), "{r}");
+}
+
+#[test]
+fn review_degree_of_zero_is_undefined() {
+    assert_eq!(ev("degree(0, x)"), "undefined");
+    assert_eq!(ev("degree(5)"), "0");
+}

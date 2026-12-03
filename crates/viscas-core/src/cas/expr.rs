@@ -645,11 +645,13 @@ impl Sym {
         if coeff.is_exact_zero() {
             return Sym::zero();
         }
-        // Combine numeric surds with the same exponent: √2·√3 = √6.
+        // Combine numeric surds with the same exponent: √2·√3 = √6
+        // (positive bases only: a^r·b^r = (ab)^r fails for negative ones).
         let mut surds: Vec<(BigRational, BigInt)> = Vec::new();
         out.retain(|f| {
             if let Node::Pow(b, e) = f.node()
                 && let (Some(bi), Some(er)) = (b.as_integer(), e.as_rational())
+                && bi.is_positive()
             {
                 if let Some(s) = surds.iter_mut().find(|s| s.0 == er) {
                     s.1 *= bi;
