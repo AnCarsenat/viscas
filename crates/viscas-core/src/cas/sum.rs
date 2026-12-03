@@ -16,22 +16,51 @@ use super::steps::record;
 
 /// `Σ_{k=a}^{b} f(k)`; `b` may be the infinity symbol. `None` when no
 /// closed form is known.
-pub fn summation(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Option<Sym> {
+///
+/// Errors: "no closed form …", or for an infinite sum "the series
+/// diverges (…)" (terms not tending to 0, partial sums tending to ±∞ or
+/// oscillating). Divergent series are never given a finite value.
+pub fn summation(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Result<Sym, String> {
+    const NONE: &str = "no closed form found for this sum";
     if let Some(s) = as_infinity(b) {
         if s < 0 {
-            return None;
+            return Err(NONE.into());
+        }
+        // Necessary condition: the terms tend to 0.
+        match limit(f, k, &Point::PosInf, Dir::Both) {
+            Ok(Lim::Fin(l)) if l.is_exact_zero() => {}
+            Ok(Lim::Fin(l)) => {
+                return Err(match super::approx::sign(&l) {
+                    Some(std::cmp::Ordering::Greater) => "the series diverges (→ ∞)".into(),
+                    Some(std::cmp::Ordering::Less) => "the series diverges (→ -∞)".into(),
+                    _ => "the series diverges (its terms do not tend to 0)".into(),
+                });
+            }
+            Ok(Lim::PosInf) => return Err("the series diverges (→ ∞)".into()),
+            Ok(Lim::NegInf) => return Err("the series diverges (→ -∞)".into()),
+            Err(e) if e.0.contains("does not exist") => {
+                return Err("the series diverges (it oscillates)".into());
+            }
+            Err(_) => {}
         }
         let n = Sym::var("_n");
-        let partial = sum_closed(f, k, a, &n)?;
-        let l = limit(&partial, "_n", &Point::PosInf, Dir::Both).ok()?;
-        let r = l.to_sym();
+        let partial = sum_closed(f, k, a, &n).ok_or(NONE)?;
+        let r = match limit(&partial, "_n", &Point::PosInf, Dir::Both) {
+            Ok(Lim::Fin(v)) => v,
+            Ok(Lim::PosInf) => return Err("the series diverges (→ ∞)".into()),
+            Ok(Lim::NegInf) => return Err("the series diverges (→ -∞)".into()),
+            Err(e) if e.0.contains("does not exist") => {
+                return Err("the series diverges (it oscillates)".into());
+            }
+            Err(_) => return Err(NONE.into()),
+        };
         record("limit of the partial sums", || (partial.clone(), r.clone()));
-        return Some(r);
+        return Ok(r);
     }
-    let r = sum_closed(f, k, a, b)?;
+    let r = sum_closed(f, k, a, b).ok_or(NONE)?;
     let r = tidy(&r);
     record("closed form of the sum", || (f.clone(), r.clone()));
-    Some(r)
+    Ok(r)
 }
 
 fn tidy(r: &Sym) -> Sym {
@@ -150,6 +179,16 @@ fn telescoping(t: &Sym, k: &str, a: &Sym, b: &Sym) -> Option<Sym> {
         return None;
     }
     let alpha0 = parts.iter().map(|p| p.1.clone()).min()?;
+    // A pole k = −α inside the range has no closed form.
+    if let Some(lo) = a.as_rational() {
+        for (_, alpha) in &parts {
+            let pole = -alpha.clone();
+            let below_hi = b.as_rational().is_none_or(|hi| pole <= hi);
+            if pole.is_integer() && pole >= lo && below_hi {
+                return None;
+            }
+        }
+    }
     let kv = Sym::var(k);
     let mut out = Vec::new();
     for (coef, alpha) in &parts {
@@ -180,15 +219,24 @@ fn telescoping(t: &Sym, k: &str, a: &Sym, b: &Sym) -> Option<Sym> {
 }
 
 /// `∏_{k=a}^{b} f(k)`.
-pub fn product(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Option<Sym> {
+pub fn product(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Result<Sym, String> {
+    const NONE: &str = "no closed form found for this product";
     if as_infinity(b).is_some() {
         let n = Sym::var("_n");
         let partial = product(f, k, a, &n)?;
-        return match limit(&partial, "_n", &Point::PosInf, Dir::Both).ok()? {
-            Lim::Fin(s) => Some(s),
-            l => Some(l.to_sym()),
+        return match limit(&partial, "_n", &Point::PosInf, Dir::Both) {
+            Ok(Lim::Fin(s)) => Ok(s),
+            Ok(_) => Err("the product diverges".into()),
+            Err(e) if e.0.contains("does not exist") => {
+                Err("the product diverges (it oscillates)".into())
+            }
+            Err(_) => Err(NONE.into()),
         };
     }
+    product_closed(f, k, a, b).ok_or_else(|| NONE.to_string())
+}
+
+fn product_closed(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Option<Sym> {
     let count = b - a + Sym::one();
     let mut out = Vec::new();
     for fac in f.factors() {
@@ -199,7 +247,7 @@ pub fn product(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Option<Sym> {
         let (base, e) = fac.base_exp();
         if !base.has_var(k) {
             // ∏ base^(e(k)) = base^(Σ e(k))
-            let s = summation(&e, k, a, b)?;
+            let s = summation(&e, k, a, b).ok()?;
             out.push(Sym::pow(base, s));
             continue;
         }
@@ -210,6 +258,15 @@ pub fn product(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Option<Sym> {
             return None;
         }
         let c1 = Sym::ratio(p.c[1].clone());
+        // A zero factor k = −α in the range makes the product 0.
+        let root = -(&p.c[0] / &p.c[1]);
+        if root.is_integer()
+            && a.as_rational().is_some_and(|lo| root >= lo)
+            && b.as_rational().is_none_or(|hi| root <= hi)
+        {
+            record("zero factor", || (f.clone(), Sym::zero()));
+            return Some(Sym::zero());
+        }
         let alpha = Sym::ratio(&p.c[0] / &p.c[1]);
         let g =
             Sym::func(Func::Gamma, b + &alpha + Sym::one()) / Sym::func(Func::Gamma, a + &alpha);

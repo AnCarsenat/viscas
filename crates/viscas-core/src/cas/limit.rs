@@ -85,6 +85,7 @@ fn fail<T>(m: impl Into<String>) -> R<T> {
 
 /// `lim_{x → point} e` (from `dir` for a finite point).
 pub fn limit(e: &Sym, x: &str, point: &Point, dir: Dir) -> R<Lim> {
+    BUDGET.with(|b| b.set(0));
     let r = lim_rec(e, x, point, dir, 0)?;
     let r = match r {
         Lim::Fin(s) => Lim::Fin(simplify(&s)),
@@ -99,8 +100,34 @@ fn has_discontinuous(e: &Sym) -> bool {
         || e.children().iter().any(has_discontinuous)
 }
 
+/// Message of a limit that provably does not exist.
+const OSCILLATES: &str = "the limit does not exist (it oscillates)";
+
+/// Errors that mean "no limit" (as opposed to "not found").
+fn is_definite_failure(e: &LimitError) -> bool {
+    e.0.contains("does not exist")
+}
+
+thread_local! {
+    /// Work budget of the current `limit` call (recursive calls).
+    static BUDGET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+const MAX_CALLS: u32 = 4000;
+
 fn lim_rec(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Lim> {
     if depth > 8 {
+        return fail("limit too complicated");
+    }
+    if crate::number::check_interrupt().is_err() {
+        return fail("interrupted");
+    }
+    let used = BUDGET.with(|b| {
+        let v = b.get() + 1;
+        b.set(v);
+        v
+    });
+    if used > MAX_CALLS {
         return fail("limit too complicated");
     }
     if !e.has_var(x) {
@@ -228,6 +255,7 @@ fn parts(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<Lim>
     let sub = |s: &Sym| -> R<Option<Lim>> {
         match lim_rec(s, x, point, dir, depth + 1) {
             Ok(l) => Ok(Some(l)),
+            Err(e) if is_definite_failure(&e) => Err(e),
             Err(_) => Ok(None),
         }
     };
@@ -249,9 +277,30 @@ fn parts(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<Lim>
             Some(acc)
         }
         Node::Mul(fs) => {
+            let (bounded, other): (Vec<Sym>, Vec<Sym>) = fs
+                .iter()
+                .cloned()
+                .partition(|f| f.has_var(x) && is_bounded(f));
             let mut acc = Lim::Fin(Sym::one());
-            for f in fs {
+            for f in &other {
                 let Some(l) = sub(f)? else { return Ok(None) };
+                let Some(n) = mul_lim(acc, l) else {
+                    return Ok(None);
+                };
+                acc = n;
+            }
+            let to_zero = matches!(&acc, Lim::Fin(s) if s.is_exact_zero() || sign(s) == Some(Ordering::Equal));
+            for f in &bounded {
+                let l = match lim_rec(f, x, point, dir, depth + 1) {
+                    Ok(l) => l,
+                    // Squeeze: bounded × (→ 0) → 0.
+                    Err(_) if to_zero => {
+                        record("squeeze theorem", || (e.clone(), Sym::zero()));
+                        return Ok(Some(Lim::Fin(Sym::zero())));
+                    }
+                    Err(err) if is_definite_failure(&err) => return Err(err),
+                    Err(_) => return Ok(None),
+                };
                 let Some(n) = mul_lim(acc, l) else {
                     return Ok(None);
                 };
@@ -301,18 +350,38 @@ fn parts(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<Lim>
         }
         Node::Pow(b, u) if !b.has_var(x) => {
             let Some(lu) = sub(u)? else { return Ok(None) };
-            let big = if matches!(b.node(), Node::Const(Const::E)) {
-                Some(Ordering::Greater)
+            if let Lim::Fin(v) = lu {
+                let r = Sym::pow(b.clone(), v);
+                return Ok((!r.has_undefined()).then_some(Lim::Fin(r)));
+            }
+            let bv = if matches!(b.node(), Node::Const(Const::E)) {
+                std::f64::consts::E
             } else {
-                sign(&(b - Sym::one()))
+                match super::approx::approx_f64(b) {
+                    Some(v) => v,
+                    None => return Ok(None),
+                }
             };
-            match (lu, big) {
-                (Lim::Fin(v), _) => Some(Lim::Fin(Sym::pow(b.clone(), v))),
-                (Lim::PosInf, Some(Ordering::Greater)) => Some(Lim::PosInf),
-                (Lim::PosInf, Some(Ordering::Less)) => Some(Lim::Fin(Sym::zero())),
-                (Lim::NegInf, Some(Ordering::Greater)) => Some(Lim::Fin(Sym::zero())),
-                (Lim::NegInf, Some(Ordering::Less)) => Some(Lim::PosInf),
-                _ => None,
+            let up = lu == Lim::PosInf;
+            // b^u for u → ±∞.
+            if bv == 1.0 {
+                Some(Lim::Fin(Sym::one()))
+            } else if bv > 1.0 {
+                Some(if up {
+                    Lim::PosInf
+                } else {
+                    Lim::Fin(Sym::zero())
+                })
+            } else if bv > 0.0 {
+                Some(if up {
+                    Lim::Fin(Sym::zero())
+                } else {
+                    Lim::PosInf
+                })
+            } else if bv > -1.0 && up {
+                Some(Lim::Fin(Sym::zero()))
+            } else {
+                return fail(OSCILLATES);
             }
         }
         Node::Pow(b, u) => {
@@ -326,14 +395,39 @@ fn parts(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<Lim>
             }
         }
         Node::Fn(f, u) => {
-            if matches!(f, Func::Floor | Func::Ceil | Func::Sign) {
+            if matches!(f, Func::Floor | Func::Ceil) {
                 return Ok(None);
             }
             let Some(lu) = sub(u)? else { return Ok(None) };
+            if *f == Func::Sign {
+                return Ok(match lu {
+                    Lim::PosInf => Some(Lim::Fin(Sym::one())),
+                    Lim::NegInf => Some(Lim::Fin(Sym::minus_one())),
+                    Lim::Fin(v) if v.is_exact_zero() || sign(&v) == Some(Ordering::Equal) => {
+                        match side_sign(u, x, point, dir) {
+                            Some(Ordering::Greater) => Some(Lim::Fin(Sym::one())),
+                            Some(Ordering::Less) => Some(Lim::Fin(Sym::minus_one())),
+                            _ => {
+                                return fail(
+                                    "the limit does not exist (the one-sided limits differ)",
+                                );
+                            }
+                        }
+                    }
+                    Lim::Fin(v) => Some(Lim::Fin(v.apply(Func::Sign))),
+                });
+            }
             match lu {
                 Lim::Fin(v) => {
                     if *f == Func::Ln && v.is_exact_zero() {
-                        Some(Lim::NegInf)
+                        match side_sign(u, x, point, dir) {
+                            Some(Ordering::Greater) => Some(Lim::NegInf),
+                            _ => {
+                                return fail(
+                                    "the limit does not exist (ln is undefined on one side)",
+                                );
+                            }
+                        }
                     } else {
                         let r = Sym::func(*f, v);
                         (!r.has_undefined()).then_some(Lim::Fin(r))
@@ -345,6 +439,7 @@ fn parts(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<Lim>
                     }
                     Func::Atan => Some(Lim::Fin(Sym::pi() / Sym::int(2))),
                     Func::Tanh => Some(Lim::Fin(Sym::one())),
+                    Func::Sin | Func::Cos | Func::Tan => return fail(OSCILLATES),
                     _ => None,
                 },
                 Lim::NegInf => match f {
@@ -352,12 +447,24 @@ fn parts(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<Lim>
                     Func::Cosh | Func::Abs => Some(Lim::PosInf),
                     Func::Atan => Some(Lim::Fin(-Sym::pi() / Sym::int(2))),
                     Func::Tanh => Some(Lim::Fin(Sym::minus_one())),
+                    Func::Sin | Func::Cos | Func::Tan => return fail(OSCILLATES),
                     _ => None,
                 },
             }
         }
         _ => None,
     })
+}
+
+/// Bounded on the reals: `sin`, `cos`, `tanh`, `atan`, `sign` and
+/// positive integer powers/products of those.
+fn is_bounded(e: &Sym) -> bool {
+    match e.node() {
+        Node::Fn(Func::Sin | Func::Cos | Func::Tanh | Func::Atan | Func::Sign, _) => true,
+        Node::Pow(b, k) => k.as_i64().is_some_and(|k| k > 0) && is_bounded(b),
+        Node::Mul(fs) => fs.iter().all(|f| f.is_num() || is_bounded(f)),
+        _ => false,
+    }
 }
 
 fn is_zero_or_inf(l: &Lim) -> (bool, bool) {
@@ -401,8 +508,10 @@ fn lhopital(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<L
         };
         let q = super::algebra::cancel(&(&dn / &dd));
         record("L'Hôpital's rule", || (n.clone() / d.clone(), q.clone()));
-        if let Ok(l) = lim_rec(&q, x, point, dir, depth + 1) {
-            return Ok(Some(l));
+        match lim_rec(&q, x, point, dir, depth + 1) {
+            Ok(l) => return Ok(Some(l)),
+            Err(e) if is_definite_failure(&e) => return Err(e),
+            Err(_) => {}
         }
     }
     Ok(None)

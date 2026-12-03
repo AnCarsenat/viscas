@@ -23,6 +23,7 @@ const MAX_DEPTH: u32 = 8;
 
 /// `∫ e dx`, or `None` when no antiderivative was found.
 pub fn integrate(e: &Sym, x: &str) -> Option<Sym> {
+    BUDGET.with(|b| b.set(0));
     let r = int_rec(e, x, 0)?;
     let r = tidy(&r);
     record("antiderivative", || (e.clone(), r.clone()));
@@ -46,8 +47,23 @@ fn linear(u: &Sym, x: &str) -> Option<(Sym, Sym)> {
     Some((c[1].clone(), c[0].clone()))
 }
 
+thread_local! {
+    /// Work budget of the current `integrate` call.
+    static BUDGET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+const MAX_CALLS: u32 = 3000;
+
 fn int_rec(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
     if depth > MAX_DEPTH {
+        return None;
+    }
+    let used = BUDGET.with(|b| {
+        let v = b.get() + 1;
+        b.set(v);
+        v
+    });
+    if used > MAX_CALLS {
         return None;
     }
     crate::number::check_interrupt().ok()?;
@@ -77,6 +93,14 @@ fn int_rec(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
     }
     if let Some(r) = table(e, x) {
         record("table of integrals", || (e.clone(), r.clone()));
+        return Some(r);
+    }
+    if let Some(r) = exp_trig(e, x) {
+        record("cyclic integration by parts", || (e.clone(), r.clone()));
+        return Some(r);
+    }
+    if let Some(r) = sqrt_quadratic(e, x) {
+        record("trigonometric substitution", || (e.clone(), r.clone()));
         return Some(r);
     }
     if let Some(r) = rational(e, x) {
@@ -277,6 +301,9 @@ fn inverse_sqrt_quadratic(e: &Sym, x: &str) -> Option<Sym> {
         return None;
     }
     let (a, k) = (c[2].as_rational()?, c[0].as_rational()?);
+    if a.is_zero() || k.is_zero() {
+        return None;
+    }
     let xv = Sym::var(x);
     let sa = Sym::ratio(a.abs()).sqrt();
     let sk = Sym::ratio(k.abs()).sqrt();
@@ -289,6 +316,140 @@ fn inverse_sqrt_quadratic(e: &Sym, x: &str) -> Option<Sym> {
     };
     record("inverse trigonometric form", || (e.clone(), r.clone()));
     Some(r)
+}
+
+/// `∫ e^(ax+b)·sin(cx+d)` and `cos` (cyclic integration by parts):
+/// `e^u (a sin v − c cos v)/(a² + c²)`, `e^u (a cos v + c sin v)/(a² + c²)`.
+fn exp_trig(e: &Sym, x: &str) -> Option<Sym> {
+    let fs = e.factors();
+    let mut konst = Vec::new();
+    let mut ex: Option<(Sym, Sym)> = None;
+    let mut tr: Option<(Func, Sym)> = None;
+    for f in fs {
+        if !f.has_var(x) {
+            konst.push(f);
+            continue;
+        }
+        match f.node() {
+            Node::Pow(b, u) if matches!(b.node(), Node::Const(Const::E)) && ex.is_none() => {
+                ex = Some((f.clone(), u.clone()));
+            }
+            Node::Fn(g @ (Func::Sin | Func::Cos), v) if tr.is_none() => tr = Some((*g, v.clone())),
+            _ => return None,
+        }
+    }
+    let ((ef, u), (g, v)) = (ex?, tr?);
+    let (a, _) = linear(&u, x)?;
+    let (c, _) = linear(&v, x)?;
+    let den = a.powi(2) + c.powi(2);
+    let (s, co) = (v.apply(Func::Sin), v.apply(Func::Cos));
+    let inner = if g == Func::Sin {
+        &a * &s - &c * &co
+    } else {
+        &a * &co + &c * &s
+    };
+    Some(Sym::mul(konst) * ef * inner / den)
+}
+
+/// `∫ √(k + a x²)` for rational `a`, `k` (trigonometric / hyperbolic
+/// substitution).
+fn sqrt_quadratic(e: &Sym, x: &str) -> Option<Sym> {
+    let (konst, rest): (Vec<Sym>, Vec<Sym>) = e.factors().into_iter().partition(|f| !f.has_var(x));
+    if rest.len() != 1 {
+        return None;
+    }
+    let (b, n) = rest[0].base_exp();
+    if n.as_rational()? != BigRational::new(1.into(), 2.into()) {
+        return None;
+    }
+    let c = sym_coeffs(&expand(&b), x)?;
+    if c.len() != 3 || !c[1].is_exact_zero() {
+        return None;
+    }
+    let (a, k) = (c[2].as_rational()?, c[0].as_rational()?);
+    if a.is_zero() || k.is_zero() {
+        return None;
+    }
+    let xv = Sym::var(x);
+    let root = rest[0].clone();
+    // u = √|a|·x, so √(k + a x²) = √(k ± u²); ∫ dx = (1/√|a|) ∫ du.
+    let sa = Sym::ratio(a.abs()).sqrt();
+    let u = &sa * &xv;
+    let kk = Sym::ratio(k.abs());
+    let sk = kk.sqrt();
+    let half = Sym::half();
+    let main = &half * &xv * &root;
+    let r = match (a.is_positive(), k.is_positive()) {
+        // √(k − u²): x/2·√… + k/(2√|a|)·asin(u/√k)
+        (false, true) => main + &half * &kk / &sa * (u / &sk).apply(Func::Asin),
+        // √(k + u²): x/2·√… + k/(2√a)·asinh(u/√k)
+        (true, true) => main + &half * &kk / &sa * (u / &sk).apply(Func::Asinh),
+        // √(u² − |k|): x/2·√… − |k|/(2√a)·acosh(u/√|k|)
+        (true, false) => main - &half * &kk / &sa * (u / &sk).apply(Func::Acosh),
+        _ => return None,
+    };
+    Some(Sym::mul(konst) * r)
+}
+
+/// A point strictly inside `(a, b)` where `f` has a non-removable
+/// singularity (pole, log singularity, `tan` asymptote), if any.
+pub fn interior_singularity(f: &Sym, x: &str, a: &Sym, b: &Sym) -> Option<Sym> {
+    use super::limit::{Dir, Lim, Point, as_infinity, limit};
+    use super::solve::{Solution, SolveOptions, solve};
+    let num = |s: &Sym| match as_infinity(s) {
+        Some(k) => Some(if k > 0 {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        }),
+        None => super::approx::approx_f64(s),
+    };
+    let (lo, hi) = (num(a)?, num(b)?);
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let mut zs: Vec<Sym> = Vec::new();
+    let den = numer_denom(&cancel(f)).1;
+    if den.has_var(x) {
+        zs.push(den);
+    }
+    fn collect(e: &Sym, x: &str, out: &mut Vec<Sym>) {
+        match e.node() {
+            Node::Pow(b, n)
+                if b.has_var(x) && n.as_num().is_some_and(|n| n.is_real() && n.is_negative()) =>
+            {
+                out.push(b.clone());
+            }
+            Node::Fn(Func::Ln, u) if u.has_var(x) => out.push(u.clone()),
+            Node::Fn(Func::Tan, u) if u.has_var(x) => out.push(u.apply(Func::Cos)),
+            _ => {}
+        }
+        for c in e.children() {
+            collect(&c, x, out);
+        }
+    }
+    collect(f, x, &mut zs);
+    let opts = SolveOptions {
+        complex: false,
+        domain: Some((lo.max(-1e6), hi.min(1e6))),
+    };
+    for z in zs {
+        let Ok(Solution::Values(vals)) = solve(&z, x, &opts) else {
+            continue;
+        };
+        for v in vals {
+            let Some(t) = super::approx::approx_f64(&v) else {
+                continue;
+            };
+            let eps = 1e-12 * t.abs().max(1.0);
+            if t > lo + eps && t < hi - eps {
+                // Removable (sin x / x) when the two-sided limit is finite.
+                if let Ok(Lim::Fin(_)) = limit(f, x, &Point::Finite(v.clone()), Dir::Both) {
+                    continue;
+                }
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// Candidate inner functions for `u = g(x)`.

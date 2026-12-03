@@ -773,7 +773,22 @@ pub(super) fn b_integrate(
         },
         (Some(a), Some(b)) => {
             let (a, b) = (arg_sym(a, span)?, arg_sym(b, span)?);
+            let constant_bounds = a.is_constant() || as_infinity(&a).is_some();
+            let constant_bounds = constant_bounds && (b.is_constant() || as_infinity(&b).is_some());
+            if constant_bounds && let Some(c) = cas::integrate::interior_singularity(&f, &x, &a, &b)
+            {
+                return Err(EvalError::other(
+                    format!("the integral diverges (singularity at {x} = {c})"),
+                    span,
+                ));
+            }
             let numeric = numeric_integral(&f, &x, &a, &b);
+            if constant_bounds && numeric.is_none() {
+                return Err(EvalError::other(
+                    "the integral diverges or could not be evaluated numerically",
+                    span,
+                ));
+            }
             if let Some(anti) = anti {
                 let at = |s: &Sym| -> Option<Sym> {
                     match as_infinity(s) {
@@ -789,10 +804,12 @@ pub(super) fn b_integrate(
                 };
                 if let (Some(fa), Some(fb)) = (at(&a), at(&b)) {
                     let r = cas::simplify(&(fb - fa));
-                    let ok = match (cas::approx_f64(&r), numeric) {
-                        (Some(e), Some(n)) => (e - n).abs() <= 1e-7 * n.abs().max(1.0),
-                        (Some(_), None) => !r.is_constant() || a.free_vars().is_empty(),
-                        _ => !r.is_constant(),
+                    // Constant bounds: the exact value must agree with the
+                    // numeric one; symbolic bounds cannot be checked.
+                    let ok = match (constant_bounds, cas::approx_f64(&r), numeric) {
+                        (true, Some(e), Some(n)) => (e - n).abs() <= 1e-7 * n.abs().max(1.0),
+                        (true, _, _) => false,
+                        (false, _, _) => true,
                     };
                     if ok {
                         return ev.sym_result(r, false, span);
@@ -801,8 +818,8 @@ pub(super) fn b_integrate(
             }
             match numeric {
                 Some(n) => Number::f64(n).map(Value::Number).at(span),
-                None => Err(EvalError::other(
-                    "the integral could not be evaluated",
+                None => Err(EvalError::unsupported(
+                    "no antiderivative found for symbolic bounds",
                     span,
                 )),
             }
@@ -879,8 +896,11 @@ pub(super) fn b_series(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> 
         Some(v) => integer_arg(v, span, "the order")?,
         None => 6,
     };
-    let r = cas::series(&f, &x, &a, n)
-        .ok_or_else(|| EvalError::other("no series expansion found at this point", span))?;
+    let r = match crate::cas::limit::as_infinity(&a) {
+        Some(sgn) => cas::series::series_infinity(&f, &x, sgn, n),
+        None => cas::series(&f, &x, &a, n),
+    }
+    .ok_or_else(|| EvalError::other("no series expansion found at this point", span))?;
     ev.sym_result(r, false, span)
 }
 
@@ -893,8 +913,9 @@ pub(super) fn b_summation(
     let f = arg_sym(first(&args), span)?;
     let k = var_name(&args[1], span)?;
     let (a, b) = (arg_sym(&args[2], span)?, arg_sym(&args[3], span)?);
+    check_integer_bounds(&a, &b, span)?;
     if let (Some(lo), Some(hi)) = (a.as_i64(), b.as_i64())
-        && hi - lo <= 100_000
+        && hi.checked_sub(lo).is_some_and(|d| d <= 100_000)
     {
         let mut terms = Vec::new();
         for i in lo..=hi {
@@ -903,8 +924,7 @@ pub(super) fn b_summation(
         }
         return ev.sym_result(Sym::add(terms), false, span);
     }
-    let r = cas::summation(&f, &k, &a, &b)
-        .ok_or_else(|| EvalError::unsupported("no closed form found for this sum", span))?;
+    let r = cas::summation(&f, &k, &a, &b).map_err(|m| closed_form_error(m, span))?;
     ev.sym_result(r, false, span)
 }
 
@@ -913,8 +933,9 @@ pub(super) fn b_product(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) ->
     let f = arg_sym(first(&args), span)?;
     let k = var_name(&args[1], span)?;
     let (a, b) = (arg_sym(&args[2], span)?, arg_sym(&args[3], span)?);
+    check_integer_bounds(&a, &b, span)?;
     if let (Some(lo), Some(hi)) = (a.as_i64(), b.as_i64())
-        && hi - lo <= 100_000
+        && hi.checked_sub(lo).is_some_and(|d| d <= 100_000)
     {
         let mut fs = Vec::new();
         for i in lo..=hi {
@@ -923,9 +944,31 @@ pub(super) fn b_product(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) ->
         }
         return ev.sym_result(Sym::mul(fs), false, span);
     }
-    let r = cas::product(&f, &k, &a, &b)
-        .ok_or_else(|| EvalError::unsupported("no closed form found for this product", span))?;
+    let r = cas::product(&f, &k, &a, &b).map_err(|m| closed_form_error(m, span))?;
     ev.sym_result(r, false, span)
+}
+
+fn closed_form_error(m: String, span: Span) -> EvalError {
+    if m.contains("diverges") {
+        EvalError::other(m, span)
+    } else {
+        EvalError::unsupported(m, span)
+    }
+}
+
+/// Numeric bounds of sums/products must be integers.
+fn check_integer_bounds(a: &Sym, b: &Sym, span: Span) -> EvalResult<()> {
+    for s in [a, b] {
+        if let Some(n) = s.as_num()
+            && !n.is_integer()
+        {
+            return Err(EvalError::other(
+                format!("sum/product bounds must be integers, got {n}"),
+                span,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `steps(expr)` is evaluated by the caller (it needs the unevaluated

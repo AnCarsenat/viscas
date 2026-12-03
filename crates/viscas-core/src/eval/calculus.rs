@@ -231,6 +231,16 @@ impl Evaluator<'_> {
         if a.is_nan() || b.is_nan() {
             return Ok(Value::Undefined);
         }
+        if !self.opts.float64
+            && let Some(f) = self.symbolic_body(&var, body)
+            && let (Some(sa), Some(sb)) = (self.sym_bound(lo), self.sym_bound(hi))
+            && let Some(c) = crate::cas::integrate::interior_singularity(&f, &var, &sa, &sb)
+        {
+            return Err(EvalError::other(
+                format!("the integral diverges (singularity at {var} = {c})"),
+                span,
+            ));
+        }
         let v = if a == b {
             0.0
         } else if a > b {
@@ -405,9 +415,20 @@ impl Evaluator<'_> {
             // Closed forms for symbolic or infinite bounds.
             let lo_v = self.sym_bound(from);
             let hi_v = self.sym_bound(to);
-            let integral =
-                |s: &Option<crate::cas::Sym>| s.as_ref().is_some_and(|s| s.as_integer().is_some());
-            if !(integral(&lo_v) && integral(&hi_v)) {
+            for (v, e) in [(&lo_v, from), (&hi_v, to)] {
+                if let Some(n) = v.as_ref().and_then(|s| s.as_num())
+                    && !n.is_integer()
+                {
+                    return Err(EvalError::other(
+                        format!("sum/product bounds must be integers, got {n}"),
+                        e.span,
+                    ));
+                }
+            }
+            // Symbolic (or infinite) bounds: closed forms. Bounds that do
+            // not evaluate symbolically take the numeric path below.
+            let symbolic = |s: &Option<crate::cas::Sym>| s.as_ref().is_some_and(|s| !s.is_num());
+            if symbolic(&lo_v) || symbolic(&hi_v) {
                 let (Some(a), Some(b)) = (lo_v, hi_v) else {
                     return Err(EvalError::other("invalid bounds", span));
                 };
@@ -420,11 +441,9 @@ impl Evaluator<'_> {
                     BigOpKind::Product => crate::cas::product(&f, &var, &a, &b),
                 };
                 return match r {
-                    Some(r) => self.sym_result(r, false, span),
-                    None => Err(EvalError::unsupported(
-                        "no closed form found for this sum/product",
-                        span,
-                    )),
+                    Ok(r) => self.sym_result(r, false, span),
+                    Err(m) if m.contains("diverges") => Err(EvalError::other(m, span)),
+                    Err(m) => Err(EvalError::unsupported(m, span)),
                 };
             }
         } else if is_inf(to) {

@@ -168,12 +168,24 @@ impl Ser {
     }
 
     fn powi(&self, k: i64) -> Option<Ser> {
+        if k.unsigned_abs() > 256 {
+            return None;
+        }
         if k < 0 {
             return self.inv()?.powi(-k);
         }
+        // Binary exponentiation.
         let mut acc = Ser::constant(Sym::one(), self.hi.max(self.lo * k + (self.hi - self.lo)));
-        for _ in 0..k {
-            acc = acc.mul(self);
+        let mut base = self.clone();
+        let mut n = k;
+        while n > 0 {
+            if n & 1 == 1 {
+                acc = acc.mul(&base);
+            }
+            n >>= 1;
+            if n > 0 {
+                base = base.mul(&base);
+            }
         }
         Some(acc)
     }
@@ -415,10 +427,14 @@ fn fn_ser(f: Func, s: &Ser, hi: i64, n: usize) -> Option<Ser> {
             Some(Ser::new(r.lo, r.c.clone(), r.hi.min(hi)))
         }
         Func::Abs => {
-            let lead = s.lead()?;
-            match super::approx::sign(&lead.0)? {
+            // Analytic only where the argument is not zero.
+            if c0.is_exact_zero() {
+                return None;
+            }
+            match super::approx::sign(&c0)? {
                 std::cmp::Ordering::Less => Some(s.neg()),
-                _ => Some(s.clone()),
+                std::cmp::Ordering::Greater => Some(s.clone()),
+                std::cmp::Ordering::Equal => None,
             }
         }
         _ => None,
@@ -459,6 +475,22 @@ pub fn series(e: &Sym, x: &str, a: &Sym, n: i64) -> Option<Sym> {
     let c: Vec<Sym> = s.c.iter().map(super::simplify::simplify).collect();
     let r = Ser::new(s.lo, c, n.min(s.hi)).to_sym_raw(&t);
     record("series expansion", || (e.clone(), r.clone()));
+    Some(r)
+}
+
+/// Expansion for `x → ±∞` in powers of `1/x`, terms of order `< n` in
+/// `1/x`.
+pub fn series_infinity(e: &Sym, x: &str, sign: i64, n: i64) -> Option<Sym> {
+    let s = series_at_infinity(e, x, sign, n)?;
+    let t = Sym::int(sign) / Sym::var(x);
+    let r = Sym::add(
+        s.c.iter()
+            .enumerate()
+            .filter(|(i, _)| s.lo + (*i as i64) < n)
+            .map(|(i, c)| super::simplify::simplify(c) * t.powi(s.lo + i as i64))
+            .collect(),
+    );
+    record("series expansion at infinity", || (e.clone(), r.clone()));
     Some(r)
 }
 

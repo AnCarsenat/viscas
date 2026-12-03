@@ -224,7 +224,8 @@ series_cases! {
 fn sum_check(src: &str, a: i64) {
     let f = p(src);
     let n = Sym::var("n");
-    let s = summation(&f, "k", &Sym::int(a), &n).unwrap_or_else(|| panic!("no closed form {src}"));
+    let s = summation(&f, "k", &Sym::int(a), &n)
+        .unwrap_or_else(|e| panic!("no closed form {src}: {e}"));
     for nn in a..a + 6 {
         let want: Sym = Sym::add((a..=nn).map(|k| f.subs("k", &Sym::int(k))).collect());
         let got = simplify(&s.subs("n", &Sym::int(nn)));
