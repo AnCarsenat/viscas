@@ -1,14 +1,15 @@
 //! Function catalog: signatures, documentation and examples for
 //! completion, signature help and hover docs.
 //!
-//! Everything goes through [`catalog`]; [`BuiltinCatalog`] adapts the
-//! evaluator's builtin table and the curated [`FUNCTION_HELP`] entries.
-//! A richer catalog (e.g. the CAS function table) implements [`Catalog`]
-//! and replaces the one line in [`catalog`].
+//! Everything goes through [`catalog`], which is [`CoreCatalog`]: the
+//! core function registry (`viscas_core::eval::catalog`, CAS functions
+//! included, every example checked by the core tests).
+//! [`BuiltinCatalog`] is the older adaptor over the builtin table and the
+//! curated [`FUNCTION_HELP`] entries.
 
 use std::sync::OnceLock;
 
-use viscas_core::eval::{ALIASES, BUILTINS};
+use viscas_core::eval::{ALIASES, BUILTINS, FnDoc};
 
 use super::FUNCTION_HELP;
 
@@ -124,7 +125,67 @@ pub trait Catalog: Send + Sync {
 
 /// The catalog in use.
 pub fn catalog() -> &'static dyn Catalog {
-    &BuiltinCatalog
+    &CoreCatalog
+}
+
+/// Catalog over the core function registry
+/// ([`viscas_core::eval::catalog`]).
+pub struct CoreCatalog;
+
+impl Catalog for CoreCatalog {
+    fn functions(&self) -> Vec<FunctionDoc> {
+        core_docs().to_vec()
+    }
+
+    fn function(&self, name: &str) -> Option<FunctionDoc> {
+        let target = resolve_alias(name);
+        core_docs().iter().find(|f| f.name == target).cloned()
+    }
+}
+
+fn core_docs() -> &'static [FunctionDoc] {
+    static DOCS: OnceLock<Vec<FunctionDoc>> = OnceLock::new();
+    DOCS.get_or_init(|| viscas_core::eval::catalog().iter().map(core_doc).collect())
+}
+
+/// `FnDoc` → `FunctionDoc`: call forms `name(…)` only (operator forms
+/// such as `√x` or `log_b(x)` are not completable signatures), fewest
+/// parameters first; examples as `input = result`.
+fn core_doc(d: &FnDoc) -> FunctionDoc {
+    let prefix = format!("{}(", d.name);
+    let mut signatures: Vec<Signature> = d
+        .signatures
+        .iter()
+        .filter(|s| s.starts_with(&prefix))
+        .map(|s| Signature::parse(s))
+        .collect();
+    if signatures.is_empty() {
+        signatures = d.signatures.iter().map(|s| Signature::parse(s)).collect();
+    }
+    signatures.sort_by_key(|s| s.params.len());
+    let mut doc = d.summary.to_string();
+    if let Some(first) = doc.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    doc.push('.');
+    if !d.aliases.is_empty() {
+        doc.push_str(&format!(" Aliases: {}.", d.aliases.join(", ")));
+    }
+    let examples = d
+        .examples
+        .iter()
+        .map(|(input, result)| match result.strip_prefix('≈') {
+            Some(v) => format!("{input} ≈ {v}"),
+            None => format!("{input} = {result}"),
+        })
+        .collect();
+    FunctionDoc {
+        name: d.name.to_string(),
+        signatures,
+        doc,
+        examples,
+        category: d.category.label().to_string(),
+    }
 }
 
 fn resolve_alias(name: &str) -> &str {
@@ -309,6 +370,39 @@ mod tests {
         assert_eq!(log.category, "elementary");
         assert!(!log.examples.is_empty());
         assert_eq!(log.full_signature().unwrap().params.len(), 2);
+    }
+
+    #[test]
+    fn cas_functions_are_in_the_catalog() {
+        let diff = catalog().function("diff").unwrap();
+        assert_eq!(diff.category, "calculus");
+        assert_eq!(diff.signatures[0].label, "diff(f)");
+        assert!(diff.examples.iter().any(|e| e == "diff(x^3, x) = 3x^2"));
+        let solve = catalog().function("solve").unwrap();
+        assert_eq!(solve.category, "solving");
+        assert!(solve.full_signature().unwrap().params.len() >= 4);
+        for name in ["simplify", "expand", "factor", "partfrac", "roots", "subs"] {
+            assert!(catalog().function(name).is_some(), "{name}");
+        }
+        let nsolve = catalog().function("nsolve").unwrap();
+        assert!(nsolve.examples[0].contains(" ≈ "), "{:?}", nsolve.examples);
+    }
+
+    #[test]
+    fn core_and_builtin_catalogs_cover_the_same_functions() {
+        let mut a: Vec<String> = CoreCatalog
+            .functions()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        let mut b: Vec<String> = BuiltinCatalog
+            .functions()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
     }
 
     #[test]
