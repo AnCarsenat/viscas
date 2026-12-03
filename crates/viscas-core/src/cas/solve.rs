@@ -119,6 +119,12 @@ pub fn solve(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
     record("move everything to one side", || {
         (eq.clone(), Sym::eq(f.clone(), Sym::zero()))
     });
+    if !opts.complex
+        && opts.domain.is_none()
+        && let Some(sol) = solve_abs_cases(&abs_normalize(&f), x, opts)?
+    {
+        return Ok(sol);
+    }
     if !f.has_var(x) {
         let z = simplify(&f);
         return match super::approx::sign(&z) {
@@ -144,6 +150,138 @@ pub fn solve(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
         )
     });
     Ok(Solution::Values(sols))
+}
+
+// ----- absolute values ----------------------------------------------------------------
+
+/// `(u^(2k))^r` → `|u|^(2k·r)` (`√(x²) = |x|`), recursively.
+fn abs_normalize(e: &Sym) -> Sym {
+    let m = if e.children().is_empty() {
+        e.clone()
+    } else {
+        e.map(&mut abs_normalize)
+    };
+    if let Node::Pow(b, r) = m.node()
+        && let Node::Pow(u, a) = b.node()
+        && let (Some(a), Some(r)) = (a.as_integer(), r.as_rational())
+        && (&a % 2u32).is_zero()
+        && !r.is_integer()
+    {
+        let e2 = BigRational::from_integer(a) * r;
+        return Sym::pow(Sym::func(Func::Abs, u.clone()), Sym::ratio(e2));
+    }
+    m
+}
+
+fn abs_kernels(e: &Sym, x: &str, out: &mut Vec<Sym>) {
+    if let Node::Fn(Func::Abs, u) = e.node()
+        && u.has_var(x)
+        && !out.contains(e)
+    {
+        out.push(e.clone());
+    }
+    for c in e.children() {
+        abs_kernels(&c, x, out);
+    }
+}
+
+/// Real equations with `|u|` (also `√(u²)`): solve each sign case
+/// `u ≥ 0` / `u < 0`, keep the solutions inside their case, and when a
+/// case holds identically (`|x| = x` for x ≥ 0) return the solution set
+/// as intervals from a sign chart on every case solution and every zero
+/// of the `u`s. `None` when there is no such kernel or a case cannot be
+/// solved (the general solver then tries).
+fn solve_abs_cases(f: &Sym, x: &str, opts: &SolveOptions) -> R<Option<Solution>> {
+    let mut ks = Vec::new();
+    abs_kernels(f, x, &mut ks);
+    if ks.is_empty() || ks.len() > 3 {
+        return Ok(None);
+    }
+    let args: Vec<Sym> = ks
+        .iter()
+        .map(|k| match k.node() {
+            Node::Fn(_, u) => u.clone(),
+            _ => unreachable!("abs kernel"),
+        })
+        .collect();
+    let mut all: Vec<Sym> = Vec::new();
+    let mut kept: Vec<Sym> = Vec::new();
+    let mut identity = false;
+    for mask in 0..(1u32 << ks.len()) {
+        let neg = |i: usize| (mask >> i) & 1 == 1;
+        let mut g = f.clone();
+        for (i, k) in ks.iter().enumerate() {
+            let r = if neg(i) { -&args[i] } else { args[i].clone() };
+            g = g.replace(k, &r);
+        }
+        let mut rest = Vec::new();
+        abs_kernels(&g, x, &mut rest);
+        if !rest.is_empty() {
+            return Ok(None);
+        }
+        let Ok(sol) = solve(&Sym::eq(g, Sym::zero()), x, opts) else {
+            return Ok(None);
+        };
+        match sol {
+            Solution::All => identity = true,
+            Solution::Values(vs) => {
+                for v in vs {
+                    if !v.is_constant() {
+                        return Ok(None);
+                    }
+                    let inside = args.iter().enumerate().all(|(i, u)| {
+                        approx_f64(&u.subs(x, &v)).is_some_and(|t| {
+                            let zero = t.abs() <= 1e-12 * t.abs().max(1.0);
+                            zero || (t < 0.0) == neg(i)
+                        })
+                    });
+                    if inside {
+                        kept.push(v.clone());
+                    }
+                    all.push(v);
+                }
+            }
+            Solution::Intervals(_) => return Ok(None),
+        }
+    }
+    record("cases of the absolute values", || {
+        (Sym::raw_add(ks.clone()), Sym::raw_add(kept.clone()))
+    });
+    if !identity {
+        let ctx = Ctx {
+            complex: false,
+            param: param_name(f),
+        };
+        return Ok(Some(Solution::Values(finalize(f, x, kept, &ctx, None))));
+    }
+    // Every point where f can change between 0 and nonzero: the case
+    // solutions, the zeros of the abs arguments and of f's denominator.
+    let ctx = Ctx {
+        complex: false,
+        param: "k".into(),
+    };
+    let mut pts = all;
+    let mut zs = args.clone();
+    zs.push(numer_denom(f).1);
+    for z in zs {
+        if !z.has_var(x) {
+            continue;
+        }
+        let Ok(cs) = solve_zero(&expand(&z), x, &ctx, 0) else {
+            return Ok(None);
+        };
+        if cs.iter().any(|c| !c.is_constant()) {
+            return Ok(None);
+        }
+        pts.extend(cs);
+    }
+    let rel = Sym::eq(f.clone(), Sym::zero());
+    Ok(Some(
+        match chart(&rel, &[(f.clone(), CmpOp::Eq)], x, Some(&pts))? {
+            Some(v) => Solution::Intervals(v),
+            None => Solution::All,
+        },
+    ))
 }
 
 /// Filters (mode, domain, substitution check), deduplicates and sorts.
@@ -1300,12 +1438,28 @@ pub fn solve_inequality(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
 
 /// Real solution set of the conjunction `f_i op_i 0` (`None`: all reals).
 fn sign_chart(rel: &Sym, links: &[(Sym, CmpOp)], x: &str) -> R<Option<Vec<Sym>>> {
+    chart(rel, links, x, None)
+}
+
+/// The sign chart with critical points computed from the links, or the
+/// `given` ones (which must include every point where a link can change
+/// its truth value).
+fn chart(rel: &Sym, links: &[(Sym, CmpOp)], x: &str, given: Option<&[Sym]>) -> R<Option<Vec<Sym>>> {
     let ctx = Ctx {
         complex: false,
         param: "k".into(),
     };
     let mut crit: Vec<(f64, Sym)> = Vec::new();
-    for (f, _) in links {
+    for c in given.unwrap_or(&[]) {
+        let Some(v) = real_value(c) else { continue };
+        if !crit
+            .iter()
+            .any(|(w, _)| (w - v).abs() <= 1e-12 * v.abs().max(1.0))
+        {
+            crit.push((v, c.clone()));
+        }
+    }
+    for (f, _) in links.iter().filter(|_| given.is_none()) {
         if !f.has_var(x) {
             continue;
         }
