@@ -402,6 +402,19 @@ impl Evaluator<'_> {
                 span,
             ));
         }
+        if v.iter().any(|x| matches!(x, Value::Expr(_))) {
+            // Symbolic entries: exact row-by-row products.
+            let mut out = Vec::with_capacity(m.rows);
+            for r in 0..m.rows {
+                let mut acc = Value::Number(Number::zero());
+                for (a, b) in m.row(r).iter().zip(v) {
+                    let t = self.arith(Arith::Mul, Value::Number(a.clone()), b.clone(), span)?;
+                    acc = self.arith(Arith::Add, acc, t, span)?;
+                }
+                out.push(acc);
+            }
+            return Ok(Value::List(out));
+        }
         let mut nums = Vec::with_capacity(v.len());
         for x in v {
             nums.push(self.expect_num(x.clone(), span)?);

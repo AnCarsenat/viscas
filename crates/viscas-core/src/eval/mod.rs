@@ -211,6 +211,10 @@
 //! | `steps(expr)` | the CAS rewrite steps of `expr` |
 //! | `integrate(f, x[, a, b])`, `limit(f, x, a[, dir])`, `series(f, x, a, n)` | calculus (`taylor` = `series`) |
 //! | `summation(f, k, a, b)`, `product(f, k, a, b)` | closed-form sums and products |
+//! | `det inv rank rref trace nullspace identity charpoly` | exact matrix algebra (symbolic entries allowed) |
+//! | `eigenvalues(A)`, `eigenvectors(A)`, `linsolve(A, b)` | eigen decomposition, linear systems |
+//! | `dot cross norm` | vectors |
+//! | `nextprime prevprime totient divisors modinv modpow crt` | number theory |
 
 mod builtins;
 mod calculus;
@@ -218,6 +222,7 @@ mod catalog;
 mod env;
 mod error;
 mod interp;
+mod linalg;
 mod ops;
 mod plot;
 mod statement;
@@ -230,6 +235,8 @@ mod calculus_cas_tests;
 mod calculus_review_tests;
 #[cfg(test)]
 mod cas_tests;
+#[cfg(test)]
+mod linalg_tests;
 #[cfg(test)]
 mod tests;
 

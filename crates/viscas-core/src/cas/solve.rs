@@ -1367,7 +1367,7 @@ fn linear_coeffs(f: &Sym, vars: &[String]) -> Option<(Vec<Sym>, Sym)> {
     Some((a.into_iter().map(Sym::add).collect(), Sym::add(b)))
 }
 
-fn is_nonzero(s: &Sym) -> bool {
+pub(crate) fn is_nonzero(s: &Sym) -> bool {
     if s.is_exact_zero() {
         return false;
     }

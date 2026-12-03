@@ -11,6 +11,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use super::env::AngleUnit;
 use super::error::{ErrorKind, EvalError, EvalResult, NumSpan};
 use super::interp::Evaluator;
+use super::linalg as la;
 use super::ops::Arith;
 use super::symbolic as sy;
 use super::value::{Function, Matrix, Value};
@@ -152,6 +153,29 @@ pub static BUILTINS: &[Builtin] = &[
     c!("subs", 2, 3, sy::b_subs, &[1]),
     c!("steps", 1, 1, sy::b_steps, &[]),
     c!("integrate", 1, 4, sy::b_integrate, &[1]),
+    // linear algebra
+    c!("det", 1, 1, la::b_det, &[]),
+    c!("inv", 1, 1, la::b_inv, &[]),
+    c!("rank", 1, 1, la::b_rank, &[]),
+    c!("rref", 1, 1, la::b_rref, &[]),
+    c!("trace", 1, 1, la::b_trace, &[]),
+    c!("nullspace", 1, 1, la::b_nullspace, &[]),
+    b!("identity", 1, 1, la::b_identity),
+    c!("charpoly", 1, 2, la::b_charpoly, &[1]),
+    c!("eigenvalues", 1, 1, la::b_eigenvalues, &[]),
+    c!("eigenvectors", 1, 1, la::b_eigenvectors, &[]),
+    c!("linsolve", 2, 2, la::b_linsolve, &[]),
+    c!("dot", 2, 2, la::b_dot, &[]),
+    c!("cross", 2, 2, la::b_cross, &[]),
+    c!("norm", 1, 1, la::b_norm, &[]),
+    // number theory
+    b!("nextprime", 1, 1, la::b_nextprime),
+    b!("prevprime", 1, 1, la::b_prevprime),
+    b!("totient", 1, 1, la::b_totient),
+    b!("divisors", 1, 1, la::b_divisors),
+    b!("modinv", 2, 2, la::b_modinv),
+    b!("modpow", 3, 3, la::b_modpow),
+    b!("crt", 2, 2, la::b_crt),
     c!("limit", 3, 4, sy::b_limit, &[1]),
     c!("series", 1, 4, sy::b_series, &[1]),
     c!("summation", 4, 4, sy::b_summation, &[1]),
