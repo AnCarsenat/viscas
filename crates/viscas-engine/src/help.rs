@@ -193,7 +193,12 @@ pub static FUNCTION_HELP: &[HelpEntry] = &[
         "eigenvalues, multiplicities and eigenvectors",
     ),
     h("linsolve", "linsolve(A, b)", "solve A·x = b"),
-    h("dot", "dot(u, v)", "dot product"),
+    h("dot", "dot(u, v)", "dot product (bilinear, no conjugation)"),
+    h(
+        "inner",
+        "inner(u, v)",
+        "Hermitian inner product (conjugates u)",
+    ),
     h("cross", "cross(u, v)", "cross product"),
     h("norm", "norm(v)", "Euclidean norm"),
     h("nextprime", "nextprime(n)", "smallest prime > n"),

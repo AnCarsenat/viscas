@@ -840,8 +840,15 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "dot",
         &["dot(u, v)"],
-        "dot product",
+        "dot product Σ uᵢvᵢ (bilinear: no conjugation; see inner)",
         &[("dot([1, 2, 3], [4, 5, 6])", "32")],
+        C::Matrices,
+    ),
+    cas(
+        "inner",
+        &["inner(u, v)"],
+        "Hermitian inner product Σ conj(uᵢ)·vᵢ, so inner(u, u) = norm(u)² (symbols count as real)",
+        &[("inner([1, i], [1, i])", "2")],
         C::Matrices,
     ),
     cas(

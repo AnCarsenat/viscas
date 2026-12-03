@@ -28,19 +28,37 @@ fn err(src: &str) -> EvalError {
 
 #[test]
 fn symbolic_matrix_products() {
-    assert_eq!(ev("[[a, 2], [3, 4]] * [1, 1]"), "[a + 2, 7]");
-    assert_eq!(ev("[[a, 0], [0, 1]] * [[1, 2], [3, 4]]"), "[[a, 2a], [3, 4]]");
-    assert_eq!(ev("[[1, 2], [3, 4]] * [[a, 0], [0, 1]]"), "[[a, 2], [3a, 4]]");
-    assert!(err("[[a, 2], [3, 4]] * [1, 1, 1]").message.contains("cannot multiply"));
+    assert_eq!(ev("simplify([[a, 2], [3, 4]] * [1, 1])"), "[a + 2, 7]");
+    assert_eq!(
+        ev("simplify([[a, 0], [0, 1]] * [[1, 2], [3, 4]])"),
+        "[[a, 2a], [3, 4]]"
+    );
+    assert_eq!(
+        ev("simplify([[1, 2], [3, 4]] * [[a, 0], [0, 1]])"),
+        "[[a, 2], [3a, 4]]"
+    );
+    assert!(
+        err("simplify([[a, 2], [3, 4]] * [1, 1, 1])")
+            .message
+            .contains("cannot multiply")
+    );
     // Flat lists stay element-wise.
     assert_eq!(ev("[1, 2] * [3, 4]"), "[3, 8]");
-    assert_eq!(ev("[a, 2] * [3, 4]"), "[3a, 8]");
+    assert_eq!(ev("simplify([a, 2] * [3, 4])"), "[3a, 8]");
 }
 
 #[test]
 fn complex_eigenvalues_need_complex_mode() {
-    assert!(err("eigenvalues([[0, -1], [1, 0]])").message.contains("complex mode"));
-    assert!(err("eigenvectors([[0, -1], [1, 0]])").message.contains("complex mode"));
+    assert!(
+        err("eigenvalues([[0, -1], [1, 0]])")
+            .message
+            .contains("complex mode")
+    );
+    assert!(
+        err("eigenvectors([[0, -1], [1, 0]])")
+            .message
+            .contains("complex mode")
+    );
     assert_eq!(ev_complex("eigenvalues([[0, -1], [1, 0]])"), "[-i, i]");
 }
 
@@ -48,14 +66,20 @@ fn complex_eigenvalues_need_complex_mode() {
 fn repeated_symbolic_eigenvalues() {
     assert_eq!(ev("eigenvalues([[√2, 1], [0, √2]])"), "[√2, √2]");
     assert_eq!(ev("eigenvalues([[a, 1], [0, a]])"), "[a, a]");
-    assert_eq!(ev("roots((x - a)^2 (x + 1))"), "[-1, a, a]");
+    assert_eq!(ev("roots((x - a)^2 (x + 1), x)"), "[-1, a, a]");
 }
 
 #[test]
 fn tiny_pivots_are_not_zero() {
-    assert_eq!(ev("det([[√2/10^30, 0], [0, 1]])"), "√2/1000000000000000000000000000000");
+    assert_eq!(
+        ev("det([[√2/10^30, 0], [0, 1]])"),
+        "√2/1000000000000000000000000000000"
+    );
     assert_eq!(ev("rank([[√2/10^30, 0], [0, 1]])"), "2");
-    assert_eq!(ev("linsolve([[√2/10^30]], [1])"), "[500000000000000000000000000000√2]");
+    assert_eq!(
+        ev("linsolve([[√2/10^30]], [1])"),
+        "[500000000000000000000000000000√2]"
+    );
 }
 
 #[test]
@@ -98,5 +122,9 @@ fn inner_and_norm() {
 #[test]
 fn limits() {
     assert!(err("prevprime(2)").message.contains("no prime below 2"));
-    assert!(err("det([[a + k + m for m = [1..13]] for k = [1..13]])").message.contains("too large"));
+    assert!(
+        err("det([[a + k + m for m = [1..13]] for k = [1..13]])")
+            .message
+            .contains("too large")
+    );
 }

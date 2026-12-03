@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use super::expr::{Const, Func, Node, Sym, work_prec};
+use super::expr::{Const, Func, Node, Sym};
 use crate::number::{Number, NumberError, Precision};
 
 type R<T> = Result<T, NumberError>;
@@ -102,17 +102,38 @@ pub fn sign(s: &Sym) -> Option<Ordering> {
     if !s.is_constant() {
         return None;
     }
-    let n = approx(s, work_prec()).ok()?;
-    if !n.is_real() {
-        return None;
+    // Decide relative to the size of the terms (a tiny constant such as
+    // √2/10^30 is not zero; sin²(π/7) + cos²(π/7) − 1 is), at increasing
+    // precision.
+    for digits in [30u32, 120] {
+        let prec = Precision::digits(digits);
+        let n = approx(s, prec).ok()?;
+        if !n.is_real() {
+            return None;
+        }
+        let scale = match s.node() {
+            Node::Add(ts) => {
+                let mut acc = Number::zero();
+                for t in ts {
+                    acc = &acc + &approx(t, prec).ok()?.abs_prec(prec);
+                }
+                acc
+            }
+            _ => n.abs_prec(prec),
+        };
+        if scale.is_zero() {
+            return Some(Ordering::Equal);
+        }
+        let ratio = n.abs_prec(prec).checked_div(&scale).ok()?.to_f64();
+        let tol = if digits == 30 { 1e-20 } else { 1e-100 };
+        if ratio > tol {
+            return n.signum_i32().map(|k| k.cmp(&0));
+        }
+        if digits == 120 {
+            return Some(Ordering::Equal);
+        }
     }
-    let v = n.to_f64();
-    // Exact cancellations (√2·√2 − 2) are already gone; a tiny value here
-    // is most likely a hidden zero.
-    if v.abs() < 1e-24 {
-        return Some(Ordering::Equal);
-    }
-    v.partial_cmp(&0.0)
+    None
 }
 
 /// Fast `f64` evaluation with `var = x` (other variables are errors →

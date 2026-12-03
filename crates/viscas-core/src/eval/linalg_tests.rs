@@ -52,13 +52,12 @@ cases! {
     eigen_sym: "eigenvalues([[2, 1], [1, 2]])" => "[1, 3]";
     eigen_repeated: "eigenvalues([[2, 1], [0, 2]])" => "[2, 2]";
     eigen_3x3: "eigenvalues([[2, 0, 0], [0, 3, 4], [0, 4, 9]])" => "[1, 2, 11]";
-    eigen_rotation_real: "eigenvalues([[0, -1], [1, 0]])" => "[]";
     eigvec_defective: "eigenvectors([[2, 1], [0, 2]])" => "[[2, 2, [[1, 0]]]]";
     eigvec_check: "A := [[4, 1], [2, 3]]; E := eigenvectors(A); A * E[1][3][1] - E[1][1] * E[1][3][1]" => "[0, 0]";
     linsolve_unique: "linsolve([[2, 1], [1, 3]], [3, 5])" => "[4/5, 7/5]";
     linsolve_inconsistent: "linsolve([[1, 1], [1, 1]], [1, 2])" => "[]";
     linsolve_param: "linsolve([[1, 1]], [2])" => "[-t_1 + 2, t_1]";
-    linsolve_symbolic: "linsolve([[a, 1], [1, -1]], [1, 0])" => "[1/(a + 1), 1/(a + 1)]";
+    linsolve_symbolic: "linsolve([[a, 1], [1, -1]], [1, 0])" => "[1/(a + 1), 1/(a + 1), a + 1 ≠ 0]";
     dot_vec: "dot([1, 2], [3, 4])" => "11";
     dot_symbolic: "dot([a, b], [a, b])" => "a^2 + b^2";
     cross_lists: "cross([1, 2, 3], [4, 5, 6])" => "[-3, 6, -3]";

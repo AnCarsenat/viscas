@@ -74,6 +74,37 @@ fn to_vec(v: &Value, span: Span) -> EvalResult<Vec<Sym>> {
     }
 }
 
+/// Matrix product with symbolic entries (`A·B`, `A·v`); shape
+/// mismatches are errors.
+pub(crate) fn symbolic_matmul(
+    ev: &mut Evaluator<'_>,
+    a: &Value,
+    b: &Value,
+    span: Span,
+) -> EvalResult<Value> {
+    let am = to_mat(a, span)?;
+    let (rows, cols) = (am.len(), am.first().map_or(0, |r| r.len()));
+    let shape_err = |what: String| {
+        EvalError::other(
+            format!("cannot multiply a {rows}×{cols} matrix by {what}"),
+            span,
+        )
+    };
+    ev.charge((rows * cols) as u64, span)?;
+    if let Some((r, c)) = super::ops::matrix_shape(b) {
+        let bm = to_mat(b, span)?;
+        let p = la::mul(&am, &bm).ok_or_else(|| shape_err(format!("a {r}×{c} matrix")))?;
+        return from_mat(ev, p, span);
+    }
+    let v = to_vec(b, span)?;
+    if v.len() != cols {
+        return Err(shape_err(format!("a vector of length {}", v.len())));
+    }
+    let col: la::Mat = v.into_iter().map(|x| vec![x]).collect();
+    let p = la::mul(&am, &col).ok_or_else(|| shape_err("a vector".into()))?;
+    from_vec(ev, p.into_iter().map(|mut r| r.remove(0)).collect(), span)
+}
+
 fn sym_value(ev: &Evaluator<'_>, s: Sym, span: Span) -> EvalResult<Value> {
     ev.sym_result(s, false, span)
 }
@@ -107,25 +138,34 @@ fn square(m: &la::Mat, span: Span) -> EvalResult<()> {
 pub(super) fn b_det(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
     square(&m, span)?;
-    sym_value(ev, la::det(&m).expect("square"), span)
+    let d = la::det(&m).map_err(|e| la_err(e, span))?;
+    sym_value(ev, d, span)
+}
+
+/// A linear-algebra failure: size limits and undecidable pivots.
+fn la_err(e: String, span: Span) -> EvalError {
+    EvalError::other(e, span)
 }
 
 pub(super) fn b_inv(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
     square(&m, span)?;
     let i = la::inverse(&m)
+        .map_err(|e| la_err(e, span))?
         .ok_or_else(|| EvalError::number(NumberError::Domain("the matrix is singular"), span))?;
     from_mat(ev, i, span)
 }
 
 pub(super) fn b_rank(_ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
-    Ok(Value::num(Number::from(la::rank(&m) as u64)))
+    let r = la::rank(&m).map_err(|e| la_err(e, span))?;
+    Ok(Value::num(Number::from(r as u64)))
 }
 
 pub(super) fn b_rref(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
-    from_mat(ev, la::rref(&m).0, span)
+    let (r, _) = la::rref(&m).map_err(|e| la_err(e, span))?;
+    from_mat(ev, r, span)
 }
 
 pub(super) fn b_trace(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
@@ -140,7 +180,7 @@ pub(super) fn b_nullspace(
     span: Span,
 ) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
-    let basis = la::nullspace(&m);
+    let basis = la::nullspace(&m).map_err(|e| la_err(e, span))?;
     Ok(Value::List(
         basis
             .into_iter()
@@ -191,7 +231,11 @@ pub(super) fn b_charpoly(
         }
         None => "λ".to_string(),
     };
-    sym_value(ev, la::charpoly(&m, &var).expect("square"), span)
+    sym_value(
+        ev,
+        la::charpoly(&m, &var).map_err(|e| la_err(e, span))?,
+        span,
+    )
 }
 
 pub(super) fn b_eigenvalues(
@@ -201,7 +245,7 @@ pub(super) fn b_eigenvalues(
 ) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
     square(&m, span)?;
-    let vals = la::eigenvalues(&m, ev.opts.complex).map_err(|e| EvalError::other(e, span))?;
+    let vals = la::eigenvalues(&m, ev.opts.complex).map_err(|e| la_err(e, span))?;
     from_vec(ev, vals, span)
 }
 
@@ -213,7 +257,7 @@ pub(super) fn b_eigenvectors(
 ) -> EvalResult<Value> {
     let m = to_mat(&args[0], span)?;
     square(&m, span)?;
-    let res = la::eigenvectors(&m, ev.opts.complex).map_err(|e| EvalError::other(e, span))?;
+    let res = la::eigenvectors(&m, ev.opts.complex).map_err(|e| la_err(e, span))?;
     let mut out = Vec::with_capacity(res.len());
     for (l, mult, basis) in res {
         let vecs = basis
@@ -236,10 +280,23 @@ pub(super) fn b_linsolve(
 ) -> EvalResult<Value> {
     let a = to_mat(&args[0], span)?;
     let b = to_vec(&args[1], span)?;
-    match la::linsolve(&a, &b).map_err(|e| EvalError::other(e, span))? {
-        Some(x) => from_vec(ev, x, span),
+    match la::linsolve(&a, &b).map_err(|e| la_err(e, span))? {
+        // Conditions on symbolic pivots follow the solution (`a + 1 ≠ 0`).
+        Some(sol) => {
+            let mut v = sol.x;
+            v.extend(sol.assumptions);
+            from_vec(ev, v, span)
+        }
         None => Ok(Value::List(Vec::new())),
     }
+}
+
+/// `inner(u, v) = Σ conj(uᵢ)·vᵢ` (Hermitian; symbols are treated as real).
+pub(super) fn b_inner(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
+    let (u, v) = (to_vec(&args[0], span)?, to_vec(&args[1], span)?);
+    let d =
+        la::inner(&u, &v).ok_or_else(|| EvalError::other("vectors of different lengths", span))?;
+    sym_value(ev, d, span)
 }
 
 pub(super) fn b_dot(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
@@ -318,10 +375,9 @@ pub(super) fn b_prevprime(
     let mut n = int_arg(ev, &args[0], span)? - 1;
     loop {
         if n < BigInt::from(2) {
-            return Err(EvalError::number(
-                NumberError::Domain("no prime below 3"),
-                span,
-            ));
+            let mut e = EvalError::number(NumberError::Domain("no prime below"), span);
+            e.message = format!("no prime below {}", &n + 1);
+            return Err(e);
         }
         ev.tick(span)?;
         if is_prime(&n).at(span)? {
@@ -388,6 +444,9 @@ pub(super) fn b_modpow(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> 
     let a = int_arg(ev, &args[0], span)?;
     let e = int_arg(ev, &args[1], span)?;
     let m = positive(ev, &args[2], span)?;
+    if m.bits() > MAX_MOD_BITS || e.bits() > MAX_MOD_BITS {
+        return Err(EvalError::number(NumberError::Limit, span));
+    }
     let base = if e.is_negative() {
         modinv(&a, &m).ok_or_else(|| {
             EvalError::number(
@@ -400,6 +459,9 @@ pub(super) fn b_modpow(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> 
     };
     Ok(int_value(base.modpow(&e.abs(), &m)))
 }
+
+/// Size limit (bits) of moduli and exponents in modular arithmetic.
+const MAX_MOD_BITS: u64 = 1 << 16;
 
 /// `crt([r1, r2, …], [m1, m2, …])`: the `x` in `[0, M)` with
 /// `x ≡ ri (mod mi)` (moduli need not be coprime when consistent).
@@ -423,6 +485,10 @@ pub(super) fn b_crt(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> Eva
     let mut x = BigInt::zero();
     let mut m = BigInt::one();
     for (r, mi) in rs.iter().zip(&ms) {
+        ev.tick(span)?;
+        if mi.bits() > MAX_MOD_BITS || m.bits() > MAX_MOD_BITS {
+            return Err(EvalError::number(NumberError::Limit, span));
+        }
         if !mi.is_positive() {
             return Err(EvalError::number(
                 NumberError::Domain("moduli must be positive"),

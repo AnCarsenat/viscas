@@ -70,6 +70,9 @@ impl Evaluator<'_> {
             (a @ (Value::Expr(_) | Value::Number(_)), b @ (Value::Expr(_) | Value::Number(_))) => {
                 self.sym_arith(op, a, b, span)
             }
+            (a, b) if op == Arith::Mul && is_symbolic_matrix_product(&a, &b) => {
+                super::linalg::symbolic_matmul(self, &a, &b, span)
+            }
             (Value::Matrix(m), Value::List(v)) if op == Arith::Mul => self.mat_vec(&m, &v, span),
             (Value::List(xs), Value::List(ys)) => {
                 if xs.len() != ys.len() {
@@ -697,6 +700,52 @@ impl Evaluator<'_> {
             EvalError::ty(format!("a {} has no member `{name}`", v.type_name()), span)
         })
     }
+}
+
+/// Rows of a matrix-like value: a numeric matrix, or a list of
+/// equal-length lists of numbers/expressions.
+fn matrix_like(v: &Value) -> Option<(usize, usize)> {
+    match v {
+        Value::Matrix(m) => Some((m.rows, m.cols)),
+        Value::List(rows) if !rows.is_empty() => {
+            let mut width = None;
+            for r in rows {
+                let Value::List(items) = r else { return None };
+                if items.is_empty() || *width.get_or_insert(items.len()) != items.len() {
+                    return None;
+                }
+                if !items
+                    .iter()
+                    .all(|x| matches!(x, Value::Number(_) | Value::Expr(_)))
+                {
+                    return None;
+                }
+            }
+            Some((rows.len(), width?))
+        }
+        _ => None,
+    }
+}
+
+fn vector_like(v: &Value) -> bool {
+    matches!(v, Value::List(items) if !items.is_empty()
+        && items.iter().all(|x| matches!(x, Value::Number(_) | Value::Expr(_))))
+}
+
+/// `A * B` / `A * v` with symbolic entries (a list of lists that is not a
+/// numeric matrix on either side): the matrix product, never an
+/// element-wise zip.
+fn is_symbolic_matrix_product(a: &Value, b: &Value) -> bool {
+    let a_list = matches!(a, Value::List(_)) && matrix_like(a).is_some();
+    let b_list = matches!(b, Value::List(_)) && matrix_like(b).is_some();
+    let b_vec_sym = vector_like(b)
+        && matches!(b, Value::List(items) if items.iter().any(|x| matches!(x, Value::Expr(_))));
+    (a_list && (matrix_like(b).is_some() || vector_like(b)))
+        || (matches!(a, Value::Matrix(_)) && (b_list || b_vec_sym))
+}
+
+pub(crate) fn matrix_shape(v: &Value) -> Option<(usize, usize)> {
+    matrix_like(v)
 }
 
 fn ordering_holds(op: CmpOp, ord: Ordering) -> bool {

@@ -166,6 +166,7 @@ pub static BUILTINS: &[Builtin] = &[
     c!("eigenvectors", 1, 1, la::b_eigenvectors, &[]),
     c!("linsolve", 2, 2, la::b_linsolve, &[]),
     c!("dot", 2, 2, la::b_dot, &[]),
+    c!("inner", 2, 2, la::b_inner, &[]),
     c!("cross", 2, 2, la::b_cross, &[]),
     c!("norm", 1, 1, la::b_norm, &[]),
     // number theory
