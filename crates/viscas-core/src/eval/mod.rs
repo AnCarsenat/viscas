@@ -236,6 +236,8 @@ mod calculus_review_tests;
 #[cfg(test)]
 mod cas_tests;
 #[cfg(test)]
+mod linalg_review_tests;
+#[cfg(test)]
 mod linalg_tests;
 #[cfg(test)]
 mod tests;
