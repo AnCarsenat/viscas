@@ -39,23 +39,21 @@ pub enum Value {
 
 /// A symbolic value with its cached numeric approximation (constant
 /// expressions only), so that numeric consumers ([`Value::as_number`],
-/// [`Value::to_f64`]) keep working on `π`, `√2`, ...
+/// [`Value::to_f64`]) keep working on `π`, `√2`, ... The approximation is
+/// computed lazily, on first use (most symbolic intermediates are never
+/// read numerically).
 #[derive(Clone, Debug)]
 pub struct SymValue {
     sym: Sym,
-    approx: Option<Number>,
+    approx: std::sync::Arc<std::sync::OnceLock<Option<Number>>>,
 }
 
 impl SymValue {
     pub fn new(sym: Sym) -> SymValue {
-        let approx = if sym.is_constant() {
-            crate::cas::approx(&sym, Precision::default())
-                .ok()
-                .map(|n| n.to_float(Precision::default()))
-        } else {
-            None
-        };
-        SymValue { sym, approx }
+        SymValue {
+            sym,
+            approx: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
     }
 
     pub fn sym(&self) -> &Sym {
@@ -64,7 +62,17 @@ impl SymValue {
 
     /// Numeric value of a constant expression (default precision).
     pub fn approx(&self) -> Option<&Number> {
-        self.approx.as_ref()
+        self.approx
+            .get_or_init(|| {
+                if self.sym.is_constant() {
+                    crate::cas::approx(&self.sym, Precision::default())
+                        .ok()
+                        .map(|n| n.to_float(Precision::default()))
+                } else {
+                    None
+                }
+            })
+            .as_ref()
     }
 }
 
