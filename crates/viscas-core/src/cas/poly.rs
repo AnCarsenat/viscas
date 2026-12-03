@@ -649,7 +649,18 @@ fn aberth(f: &Poly) -> Vec<(f64, f64)> {
                     x = x.sub(p.div(dp));
                 }
             }
-            let im = if x.1.abs() <= 1e-12 * x.0.abs().max(1.0) {
+            // A tiny imaginary part is dropped only if the real part is a
+            // root itself (residual test relative to the term sizes).
+            let re = C(x.0, 0.0);
+            let scale: f64 = c
+                .iter()
+                .enumerate()
+                .map(|(i, a)| a.abs() * x.0.abs().powi(i as i32))
+                .sum::<f64>()
+                .max(f64::MIN_POSITIVE);
+            let im = if x.1.abs() <= 1e-9 * x.0.abs().max(1.0)
+                && horner(&c, re).0.abs() <= 1e-10 * scale
+            {
                 0.0
             } else {
                 x.1

@@ -500,10 +500,14 @@ pub fn coeffs(e: &Sym, x: &str) -> Option<Vec<Sym>> {
     Some(c)
 }
 
-/// Degree of `e` in `x` (`None` if not a polynomial in `x`).
+/// Degree of `e` in `x` (`None` if not a polynomial in `x`, and for the
+/// zero polynomial, whose degree is undefined).
 pub fn degree(e: &Sym, x: &str) -> Option<usize> {
     let ex = expand_rec(e);
     let c = sym_coeffs(&ex, x)?;
+    if c.len() == 1 && c[0].is_exact_zero() {
+        return None;
+    }
     Some(c.len() - 1)
 }
 

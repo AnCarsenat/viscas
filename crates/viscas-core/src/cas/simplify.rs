@@ -5,6 +5,14 @@
 //! expansion, Pythagorean trig/hyperbolic rewrites, logarithm and square
 //! root rules and denominator rationalization. "Simplest" is the smallest
 //! node count, then the shortest text.
+//!
+//! # Domains
+//!
+//! Like `cancel`, `simplify` may drop removable singularities
+//! (`(x² − 1)/(x − 1) → x + 1`, conventional for a CAS), and the canonical
+//! constructors already cancel `x/x = 1`. Operations whose answer depends
+//! on the domain — `solve`, inequalities, limits — work on the original
+//! (uncancelled) expression and exclude its poles.
 
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive};
