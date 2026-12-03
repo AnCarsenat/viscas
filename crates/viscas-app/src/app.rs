@@ -1,8 +1,8 @@
 //! Application setup: app-level actions and dialogs (key bindings are
 //! dispatched by `keymap::live`).
 
-use gtk::gio;
 use gtk::prelude::*;
+use gtk::{gio, glib};
 
 use crate::ctx::AppCtx;
 use crate::{prefs_window, settings, window};
@@ -43,10 +43,13 @@ pub fn build() -> gtk::Application {
     let ctx = AppCtx::new();
     let startup_ctx = ctx.clone();
     app.connect_startup(move |app| setup(app, &startup_ctx));
-    // Write a pending automatic preferences save before exiting, then tear
-    // the UI down while the main loop and thread-locals still exist.
+    // Finish document saves and remember the export settings, write a
+    // pending automatic preferences save, then tear the UI down while the
+    // main loop and thread-locals still exist.
     let shutdown_ctx = ctx.clone();
     app.connect_shutdown(move |_| {
+        crate::doc_ui::shutdown();
+        crate::export::shutdown();
         settings::flush(&shutdown_ctx);
         teardown();
     });
@@ -68,13 +71,11 @@ pub fn build() -> gtk::Application {
 /// handlers then touch thread-locals that are already gone, which panics
 /// inside a GTK callback and aborts the process.
 fn teardown() {
-    crate::export::shutdown();
     for window in gtk::Window::list_toplevels() {
         if let Ok(window) = window.downcast::<gtk::Window>() {
             window.destroy();
         }
     }
-    crate::doc_ui::shutdown();
     crate::editors::console::style::shutdown();
     crate::theme::shutdown();
     settings::shutdown();
@@ -91,16 +92,25 @@ fn setup(app: &gtk::Application, ctx: &AppCtx) {
     // shared document; Cancel aborts the whole quit.
     let quit = gio::ActionEntry::builder("quit")
         .activate(|app: &gtk::Application, _, _| {
-            // The active window may be a dialog without the action (the
-            // export dialog); ask through the first window that has it so
-            // the save prompt is never skipped.
-            let active = app.active_window();
-            let asked = active
-                .into_iter()
-                .chain(app.windows())
-                .any(|w| WidgetExt::activate_action(&w, "win.quit-request", None).is_ok());
-            if !asked {
-                app.quit();
+            // Always through a main window's quit-request (its save prompt),
+            // even when a dialog is active. Without a main window there is
+            // no document UI to ask through: do nothing rather than quit
+            // without the prompt.
+            let main = app
+                .active_window()
+                .and_downcast::<gtk::ApplicationWindow>()
+                .or_else(|| {
+                    app.windows()
+                        .into_iter()
+                        .find_map(|w| w.downcast::<gtk::ApplicationWindow>().ok())
+                });
+            match main {
+                Some(w) => {
+                    if let Err(e) = WidgetExt::activate_action(&w, "win.quit-request", None) {
+                        glib::g_warning!("viscas", "quit: {e}");
+                    }
+                }
+                None => glib::g_debug!("viscas", "quit: no main window"),
             }
         })
         .build();

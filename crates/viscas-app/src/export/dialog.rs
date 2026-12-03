@@ -217,8 +217,10 @@ impl ExportDialog {
         // so GTK never disposes it (and never emits `destroy`) while KEEP
         // is set: closing must release it, so the next open builds a fresh
         // dialog and nothing is left to be finalized at process exit.
+        // One handler: the settings are remembered before the state is
+        // released (no dependence on handler order).
         inner.w.window.connect_close_request(|_| {
-            release();
+            remember_and_release();
             glib::Propagation::Proceed
         });
         inner.w.window.connect_destroy(|_| release());
@@ -229,11 +231,20 @@ impl ExportDialog {
     /// thread-locals are still alive.
     pub fn shutdown() {
         let window = OPEN.with_borrow(Weak::upgrade).map(|i| i.w.window.clone());
-        release();
+        remember_and_release();
         if let Some(w) = window {
             w.destroy();
         }
     }
+}
+
+/// Closing: keeps the dialog's settings in the preferences, then releases
+/// its state.
+fn remember_and_release() {
+    if let Some(inner) = OPEN.try_with(|o| o.borrow().upgrade()).ok().flatten() {
+        inner.remember();
+    }
+    release();
 }
 
 /// Stops the dialog's pick and preview and clears its slots.
@@ -623,13 +634,6 @@ impl Inner {
                 i.set_world(world);
                 i.changed();
             }
-        });
-        let weak = Rc::downgrade(rc);
-        w.window.connect_close_request(move |_| {
-            if let Some(i) = weak.upgrade() {
-                i.remember();
-            }
-            glib::Propagation::Proceed
         });
     }
 

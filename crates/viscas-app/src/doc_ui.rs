@@ -30,6 +30,8 @@ thread_local! {
     static CLOSING: Cell<bool> = const { Cell::new(false) };
     /// A background save or open is running.
     static BUSY: Cell<bool> = const { Cell::new(false) };
+    /// A window close waits for the running save (see `when_jobs_done`).
+    static CLOSE_DEFERRED: Cell<bool> = const { Cell::new(false) };
     /// Saves/opens requested while one was running, run in order after it.
     static QUEUE: RefCell<JobQueue<DocUi, SaveDone>> = RefCell::default();
 }
@@ -116,9 +118,49 @@ impl Drop for BusyGuard {
     }
 }
 
-/// Application shutdown: drops queued saves/opens (and the windows they
-/// reference) before thread-locals are destroyed.
+/// No save or open is running or waiting.
+fn jobs_idle() -> bool {
+    !BUSY.get() && QUEUE.with_borrow(|q| q.items.is_empty())
+}
+
+/// Runs `f` once no save or open is running or waiting, so closing or
+/// quitting never cuts a save short.
+fn when_jobs_done(f: impl FnOnce() + 'static) {
+    if jobs_idle() {
+        f();
+        return;
+    }
+    let mut f = Some(f);
+    glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+        if !jobs_idle() {
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(f) = f.take() {
+            f();
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// How long application shutdown waits for a running or queued save.
+const SHUTDOWN_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Application shutdown (backstop: closing and quitting already wait):
+/// queued opens are dropped, running and queued saves are given up to
+/// [`SHUTDOWN_SAVE_WAIT`] on the main loop, then the queue (and the
+/// windows it references) is dropped before thread-locals are destroyed.
 pub fn shutdown() {
+    QUEUE.with_borrow_mut(|q| q.items.retain(|(_, p)| matches!(p, Pending::Save { .. })));
+    let main = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + SHUTDOWN_SAVE_WAIT;
+    while !jobs_idle() && std::time::Instant::now() < deadline {
+        if !main.iteration(false) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    if !jobs_idle() {
+        glib::g_warning!("viscas", "exiting while a document save is still running");
+    }
     let queue = QUEUE.with_borrow_mut(std::mem::take);
     drop(queue);
 }
@@ -476,16 +518,22 @@ impl DocUi {
                 return;
             }
             CLOSING.set(true);
-            let app = this.window().and_then(|w| w.application());
-            if let Some(app) = app {
-                // Main windows first: their floating windows then close
-                // without editing the layout.
-                let mut windows = app.windows();
-                windows.sort_by_key(|w| !w.is::<gtk::ApplicationWindow>());
-                for w in windows {
-                    w.close();
+            // After a Save choice the save is still finishing here.
+            when_jobs_done(move || {
+                let app = this.window().and_then(|w| w.application());
+                if let Some(app) = app {
+                    // Main windows first: their floating windows then close
+                    // without editing the layout. No other window vetoes its
+                    // close-request once the main window is gone (floating
+                    // areas, preferences, export and prompts all proceed).
+                    let mut windows = app.windows();
+                    windows.sort_by_key(|w| !w.is::<gtk::ApplicationWindow>());
+                    for w in windows {
+                        w.close();
+                        debug_assert!(!w.is_visible(), "{} vetoed the quit", w.type_().name());
+                    }
                 }
-            }
+            });
         });
     }
 }
@@ -747,6 +795,21 @@ pub fn install(
 
     let close_ui = ui.clone();
     window.connect_close_request(move |w| {
+        // A running or queued save finishes first (the window closes
+        // when it is done).
+        if !jobs_idle() {
+            if !CLOSE_DEFERRED.replace(true) {
+                close_ui.set_status("finishing the save…");
+                let w = w.downgrade();
+                when_jobs_done(move || {
+                    CLOSE_DEFERRED.set(false);
+                    if let Some(w) = w.upgrade() {
+                        w.close();
+                    }
+                });
+            }
+            return glib::Propagation::Stop;
+        }
         if CLOSING.get() {
             return glib::Propagation::Proceed;
         }
