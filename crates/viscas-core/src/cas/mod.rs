@@ -24,6 +24,7 @@ pub mod solve;
 mod special;
 pub mod steps;
 pub mod sum;
+mod zassenhaus;
 
 #[cfg(test)]
 mod calculus_tests;

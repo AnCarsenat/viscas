@@ -505,8 +505,131 @@ fn irreducible_roots(f: &Poly, complex: bool) -> Vec<Sym> {
             }
             out
         }
+        4 => quartic(f).unwrap_or_else(|| numeric_roots(f, complex)),
+        n if c[1..n].iter().all(|a| a.is_zero()) => binomial_roots(f, complex),
+        // Irreducible factors of degree ≥ 5 have no general formula in
+        // radicals: numeric roots.
         _ => numeric_roots(f, complex),
     }
+}
+
+/// Largest total size of exact quartic roots; larger results are given
+/// numerically.
+const MAX_QUARTIC_SIZE: usize = 160;
+
+/// Ferrari's method for an irreducible quartic: exact roots in radicals
+/// (all four; the caller drops the non-real ones in real mode). `None`
+/// when they would be too large, or as a safeguard when they do not
+/// match the numeric roots.
+fn quartic(f: &Poly) -> Option<Vec<Sym>> {
+    let c = &f.c;
+    let q = |n: i64| BigRational::from_integer(BigInt::from(n));
+    let a4 = &c[4];
+    let (a, b, cc, d) = (&c[3] / a4, &c[2] / a4, &c[1] / a4, &c[0] / a4);
+    // x = y − a/4: y⁴ + p y² + q y + r
+    let a2 = &a * &a;
+    let p = &b - &a2 * q(3) / q(8);
+    let qq = &a2 * &a / q(8) - &a * &b / q(2) + &cc;
+    let r = -(&a2 * &a2) * q(3) / q(256) + &a2 * &b / q(16) - &a * &cc / q(4) + &d;
+    let shift = rq(&(-&a / q(4)));
+    let ys: Vec<Sym> = if qq.is_zero() {
+        let mut out = Vec::new();
+        for y2 in quadratic(&Sym::one(), &rq(&p), &rq(&r)) {
+            let y = y2.sqrt();
+            out.push(-&y);
+            out.push(y);
+        }
+        out
+    } else {
+        // Resolvent cubic 8m³ + 8p m² + (2p² − 8r) m − q² = 0 has a
+        // positive root.
+        let coeffs = [-(&qq * &qq), &p * &p * q(2) - &r * q(8), &p * q(8), q(8)];
+        let res = Poly::new(coeffs.to_vec());
+        let m = match res.rational_roots().into_iter().find(|m| m.is_positive()) {
+            Some(m) => rq(&m),
+            None => {
+                cubic(&coeffs[3], &coeffs[2], &coeffs[1], &coeffs[0], false)
+                    .into_iter()
+                    .filter_map(|s| approx_f64(&s).map(|v| (v, s)))
+                    .max_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(Ordering::Equal))
+                    .filter(|(v, _)| *v > 0.0)?
+                    .1
+            }
+        };
+        let s = (Sym::int(2) * &m).sqrt();
+        let base = -Sym::int(2) * rq(&p) - Sym::int(2) * &m;
+        let qs = Sym::int(2) * rq(&qq) / &s;
+        let t1 = (&base - &qs).sqrt();
+        let t2 = (&base + &qs).sqrt();
+        vec![
+            (&s - &t1) / Sym::int(2),
+            (&s + &t1) / Sym::int(2),
+            (-&s - &t2) / Sym::int(2),
+            (-&s + &t2) / Sym::int(2),
+        ]
+    };
+    let raw: Vec<Sym> = ys.into_iter().map(|y| y + &shift).collect();
+    if raw.iter().map(Sym::size).sum::<usize>() > MAX_QUARTIC_SIZE {
+        return None;
+    }
+    let roots: Vec<Sym> = raw
+        .into_iter()
+        .map(|x| {
+            let t = tidy(&x);
+            if t.size() <= x.size() { t } else { x }
+        })
+        .collect();
+    // Safeguard: every exact root matches a distinct numeric root.
+    let mut numeric: Vec<(f64, f64)> = f.numeric_roots();
+    for x in &roots {
+        let n = approx(x, work_prec()).ok()?;
+        let (re, im) = n.to_complex_f64();
+        let (i, dist) = numeric
+            .iter()
+            .enumerate()
+            .map(|(i, &(a, b))| (i, (a - re).hypot(b - im)))
+            .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Ordering::Equal))?;
+        if dist > 1e-8 * re.hypot(im).max(1.0) {
+            return None;
+        }
+        numeric.swap_remove(i);
+    }
+    record("Ferrari's method (quartic)", || {
+        (f.to_sym(&Sym::var("x")), Sym::raw_add(roots.clone()))
+    });
+    Some(roots)
+}
+
+/// Roots of an irreducible binomial `a xⁿ + b`: `ρ·e^(iθ)` with
+/// `ρ = |b/a|^(1/n)` (real roots only unless `complex`).
+fn binomial_roots(f: &Poly, complex: bool) -> Vec<Sym> {
+    let n = f.deg();
+    let c = -&f.c[0] / &f.c[n];
+    let rho = Sym::pow(rq(&c.abs()), Sym::rat(1, n as i64));
+    let positive = c.is_positive();
+    let mut out = Vec::new();
+    if !complex {
+        if positive {
+            out.push(rho.clone());
+            if n.is_multiple_of(2) {
+                out.insert(0, -&rho);
+            }
+        } else if !n.is_multiple_of(2) {
+            out.push(-&rho);
+        }
+        return out;
+    }
+    for k in 0..n as i64 {
+        // θ = 2πk/n (c > 0) or (2k + 1)π/n (c < 0)
+        let num = if positive { 2 * k } else { 2 * k + 1 };
+        let theta = Sym::rat(num, n as i64) * Sym::pi();
+        let z = theta.apply(Func::Cos) + Sym::i() * theta.apply(Func::Sin);
+        out.push(&rho * z);
+    }
+    record("roots of a binomial", || {
+        (f.to_sym(&Sym::var("x")), Sym::raw_add(out.clone()))
+    });
+    out
 }
 
 fn numeric_roots(f: &Poly, complex: bool) -> Vec<Sym> {

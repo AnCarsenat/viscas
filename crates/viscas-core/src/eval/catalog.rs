@@ -692,8 +692,15 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "roots",
         &["roots(p)", "roots(p, x)"],
-        "all roots of a polynomial with multiplicity",
-        &[("roots(x^3 - x)", "[-1, 0, 1]")],
+        "all roots of a polynomial with multiplicity: complete factorization over ℚ, exact roots of every factor of degree ≤ 4 (Ferrari for quartics while the radicals stay small) and of binomials a·xⁿ + b; other factors of degree ≥ 5 numerically (≈)",
+        &[
+            ("roots(x^3 - x)", "[-1, 0, 1]"),
+            (
+                "roots(x^4 + 4x - 1)",
+                "[-(√(4√2 - 2) + √2)/2, √(4√2 - 2)/2 - √2/2]",
+            ),
+            ("roots(x^5 - 2)", "[2^(1/5)]"),
+        ],
         C::Solving,
     ),
     with_aliases(
@@ -839,7 +846,7 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "eigenvalues",
         &["eigenvalues(A)"],
-        "eigenvalues with multiplicity (exact via the characteristic polynomial)",
+        "eigenvalues with multiplicity (exact via the fully factored characteristic polynomial; irreducible factors of degree ≥ 5 numerically)",
         &[
             ("eigenvalues([[2, 1], [1, 2]])", "[1, 3]"),
             (

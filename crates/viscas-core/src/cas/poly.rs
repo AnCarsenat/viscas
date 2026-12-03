@@ -1,6 +1,7 @@
 //! Dense univariate polynomials over ℚ: arithmetic, gcd, square-free
-//! decomposition, rational roots, factorization over ℤ (rational roots +
-//! Kronecker's method for small degrees) and numeric roots (Aberth).
+//! decomposition, rational roots, factorization over ℤ (rational roots,
+//! Berlekamp–Zassenhaus, Kronecker's method as a fallback) and numeric
+//! roots (Aberth).
 
 use num_bigint::BigInt;
 use num_integer::Integer as _;
@@ -272,8 +273,10 @@ impl Poly {
 
     /// Factorization over ℚ: `(constant, [(irreducible primitive integer
     /// factor with positive lead, multiplicity)])`, factors sorted by
-    /// degree. Factors of degree > `KRONECKER_MAX_DEGREE` (12) that could not
-    /// be split are returned as they are.
+    /// degree. Complete for degrees up to 64 (Berlekamp–Zassenhaus, with
+    /// budgets); beyond the budgets Kronecker's method (degree ≤ 12) is
+    /// tried, and a factor that still could not be split is returned as it
+    /// is.
     pub fn factor(&self) -> (BigRational, Vec<(Poly, usize)>) {
         let (content, _) = self.primitive();
         let mut out: Vec<(Poly, usize)> = Vec::new();
@@ -432,7 +435,12 @@ fn factor_square_free(f: &Poly) -> Vec<Poly> {
     if rest.deg() >= 1 {
         let (_, prim) = rest.primitive();
         if prim.deg() >= 4 {
-            out.extend(kronecker(&prim));
+            // Zassenhaus (modular factorization, Hensel lifting,
+            // recombination); Kronecker when its budgets are exceeded.
+            match super::zassenhaus::factor_zassenhaus(&prim) {
+                Some(fs) => out.extend(fs),
+                None => out.extend(kronecker(&prim)),
+            }
         } else {
             out.push(prim);
         }

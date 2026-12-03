@@ -164,3 +164,64 @@ cases! {
     cond_constant_pivot_unchanged: "rank([[1, a], [2, 2a]])" => "1";
     cond_det_plain: "det([[a, 1], [1, 1]])" => "a - 1";
 }
+
+// ----- 4. exact roots of high-degree polynomials and eigenvalues -------------------
+
+cases! {
+    roots_degree13_factored: "roots(expand((x^4 - 10x^2 + 1)(x^4 + x + 1)(x^5 - x - 1)))" =>
+        "[-√(2√6 + 5), -√(5 - 2√6), √(5 - 2√6), ≈1.16730397826, √(2√6 + 5)]";
+    factor_degree13: "factor(expand((x^4 - 10x^2 + 1)(x^4 + x + 1)(x^5 - x - 1)))" =>
+        "(x^4 - 10x^2 + 1)(x^4 + x + 1)(x^5 - x - 1)";
+    roots_ferrari: "roots(x^4 + 4x - 1)" => "[-(√(4√2 - 2) + √2)/2, √(4√2 - 2)/2 - √2/2]";
+    solve_ferrari: "solve(x^4 + 4x - 1 = 0, x)" => "[-(√(4√2 - 2) + √2)/2, √(4√2 - 2)/2 - √2/2]";
+    roots_quartic_too_large: "roots(x^4 - 4x^3 + 2x - 1)" => "[≈-0.817866051584, ≈3.88451768694]";
+    roots_binomial: "roots(x^5 - 2)" => "[2^(1/5)]";
+    roots_binomial_even: "roots(x^6 - 2)" => "[-2^(1/6), 2^(1/6)]";
+}
+
+#[test]
+fn exact_roots_are_roots() {
+    let mut s = Session::new();
+    s.opts.complex = true;
+    for (p, n) in [
+        ("x^4 + 4x - 1", 4),
+        ("x^4 + x^3 + x^2 + x + 1", 4),
+        ("x^5 - 2", 5),
+    ] {
+        let r = s.eval(&format!("roots({p})")).expect("roots").to_string();
+        assert!(!r.contains('≈'), "{p}: {r}");
+        let check = s
+            .eval(&format!(
+                "R := roots({p}); [abs(num(subs({p}, x, r))) < 10^-12 for r = R]"
+            ))
+            .expect("check")
+            .to_string();
+        assert_eq!(
+            check,
+            format!("[{}]", vec!["true"; n].join(", ")),
+            "{p}: {r}"
+        );
+    }
+}
+
+#[test]
+fn eigenvalues_6x6_exact() {
+    // Companion matrix of (x^2 − 2)(x^4 + 4x − 1).
+    let a = "[[0, 0, 0, 0, 0, -2], [1, 0, 0, 0, 0, 8], [0, 1, 0, 0, 0, 1], \
+             [0, 0, 1, 0, 0, -4], [0, 0, 0, 1, 0, 2], [0, 0, 0, 0, 1, 0]]";
+    let mut s = Session::new();
+    s.opts.complex = true;
+    let r = s
+        .eval(&format!("eigenvalues({a})"))
+        .expect("eigenvalues")
+        .to_string();
+    assert!(!r.contains('≈'), "{r}");
+    assert!(r.contains("√(4√2 - 2)") && r.contains("√2"), "{r}");
+    let check = s
+        .eval(&format!(
+            "A := {a}; P := charpoly(A, x); [abs(num(subs(P, x, l))) < 10^-10 for l = eigenvalues(A)]"
+        ))
+        .expect("check")
+        .to_string();
+    assert_eq!(check, "[true, true, true, true, true, true]", "{r}");
+}
