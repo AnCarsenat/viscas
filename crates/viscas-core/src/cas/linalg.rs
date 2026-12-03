@@ -70,10 +70,7 @@ pub fn zero_status(s: &Sym) -> Option<bool> {
         }
         return Some(simplify(s).is_exact_zero());
     }
-    if cancel(s).is_exact_zero() || simplify(s).is_exact_zero() {
-        return Some(true);
-    }
-    Some(false)
+    Some(cancel(s).is_exact_zero() || simplify(s).is_exact_zero())
 }
 
 fn is_zero(s: &Sym) -> R<bool> {
