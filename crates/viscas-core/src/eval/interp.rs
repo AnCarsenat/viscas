@@ -391,6 +391,15 @@ impl<'a> Evaluator<'a> {
     fn eval_ident(&mut self, name: &str, span: Span) -> EvalResult<Value> {
         let name = canonical_name(name);
         if let Some(v) = self.lookup_known(name, span)? {
+            if let Value::Expr(s) = &v
+                && let Some(log) = &mut self.domain_log
+            {
+                for c in s.domain() {
+                    if !log.contains(c) {
+                        log.push(c.clone());
+                    }
+                }
+            }
             return Ok(v);
         }
         if let Some(pieces) = self.split_name(name) {
@@ -1500,7 +1509,15 @@ impl<'a> Evaluator<'a> {
         match &*lhs.kind {
             ExprKind::Ident(name) => {
                 let name = canonical_name(name);
-                let v = self.eval(&body)?;
+                // Keep the domain of the original expression with a
+                // symbolic value (`g := simplify(x^2/x)` needs x ≠ 0).
+                let outer = self.domain_log.replace(Vec::new());
+                let r = self.eval(&body);
+                let conds = std::mem::replace(&mut self.domain_log, outer).unwrap_or_default();
+                let v = match r? {
+                    Value::Expr(s) if !conds.is_empty() => Value::Expr(s.with_domain(conds)),
+                    v => v,
+                };
                 if !(with_eq && self.set_local(name, v.clone())) {
                     self.define_global(name, v.clone(), lhs.span)?;
                 }

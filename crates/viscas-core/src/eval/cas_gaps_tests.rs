@@ -290,6 +290,10 @@ cases! {
     product_call_solve: "solve(x (x - 1)^2 = 0, x)" => "[0, 1]";
     product_call_limit: "limit(x (x + 1)^2/x, x, 0)" => "1";
     product_call_function_stays_call: "f(t) := t + 1; f (2)^2" => "9";
+    stored_domain_hole: "g := simplify(x^2/x); solve(g = 0, x)" => "[]";
+    stored_domain_cancel: "h := cancel((x^2 - 1)/(x - 1)); solve(h = 2, x)" => "[]";
+    stored_domain_kept: "g := simplify(x^2/x); g" => "x";
+    stored_domain_user_fn: "g(x) := x/x; solve(g(x) > 0, x)" => "[x < 0, x > 0]";
 }
 
 #[test]
