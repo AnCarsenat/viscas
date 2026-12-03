@@ -18,7 +18,7 @@
 //!   expressions also become numbers wherever a number is required
 //!   (ranges, indices, `round`, plotting, comparisons with `<`).
 
-use num_traits::ToPrimitive;
+use num_traits::{ToPrimitive, Zero};
 
 use super::builtins::Builtin;
 use super::env::AngleUnit;
@@ -34,10 +34,14 @@ use crate::syntax::{CmpOp, Span};
 const ELEMENTARY: &[&str] = &[
     "sqrt", "cbrt", "root", "abs", "sign", "exp", "ln", "log", "sin", "cos", "tan", "sec", "csc",
     "cot", "asin", "acos", "atan", "asec", "acsc", "acot", "sinh", "cosh", "tanh", "csch", "sech",
-    "coth", "asinh", "acosh", "atanh", "floor", "ceil", "gamma", "fact",
+    "coth", "asinh", "acosh", "atanh", "floor", "ceil", "gamma", "fact", "zeta",
 ];
 
 const TRIG: &[&str] = &["sin", "cos", "tan", "sec", "csc", "cot"];
+
+/// CAS builtins whose first argument's domain (computed before the
+/// canonical constructors simplify it) restricts the result.
+const DOMAIN_AWARE: &[&str] = &["solve", "limit"];
 const INV_TRIG: &[&str] = &["asin", "acos", "atan", "asec", "acsc", "acot"];
 
 fn contains_fn(s: &Sym) -> bool {
@@ -131,6 +135,11 @@ impl Evaluator<'_> {
         }
         if matches!(op, Arith::Div) && y.is_exact_zero() {
             return Err(EvalError::number(NumberError::DivisionByZero, span));
+        }
+        match op {
+            Arith::Div => self.note_domain(&y, CmpOp::Ne),
+            Arith::Pow => self.note_pow_domain(&x, &y),
+            _ => {}
         }
         let real = !contains_complex_num(&x) && !contains_complex_num(&y);
         let r = match op {
@@ -226,6 +235,7 @@ impl Evaluator<'_> {
         if degrees && TRIG.contains(&b.name) {
             syms[0] = &syms[0] * Sym::pi() / Sym::int(180);
         }
+        self.note_call_domain(b.name, &syms);
         let mut r = apply_named(b.name, &syms)?;
         if degrees && INV_TRIG.contains(&b.name) {
             r = r * Sym::int(180) / Sym::pi();
@@ -275,8 +285,19 @@ impl Evaluator<'_> {
         self.push_scope(frame);
         let mut out = Vec::with_capacity(args.len());
         let mut err = None;
-        for a in args {
-            match self.eval(a) {
+        let mut domain = None;
+        for (i, a) in args.iter().enumerate() {
+            let track = i == 0 && DOMAIN_AWARE.contains(&b.name);
+            let outer = if track {
+                self.domain_log.replace(Vec::new())
+            } else {
+                None
+            };
+            let r = self.eval(a);
+            if track {
+                domain = std::mem::replace(&mut self.domain_log, outer);
+            }
+            match r {
                 Ok(v) => out.push(v),
                 Err(e) => {
                     err = Some(e);
@@ -286,9 +307,70 @@ impl Evaluator<'_> {
         }
         self.pop_scope();
         self.symbolic = saved;
+        self.pending_domain = domain;
         match err {
             Some(e) => Err(e),
             None => Ok(out),
+        }
+    }
+
+    /// Records a domain condition `f op 0` of the expression being
+    /// evaluated (only inside the equation of a domain-aware builtin, and
+    /// only for non-constant `f`).
+    pub(crate) fn note_domain(&mut self, f: &Sym, op: CmpOp) {
+        if let Some(log) = &mut self.domain_log
+            && !f.is_constant()
+            && !f.has_undefined()
+            && !f.is_rel()
+            && log.len() < 64
+        {
+            let c = Sym::rel(vec![f.clone(), Sym::zero()], vec![op]);
+            if !log.contains(&c) {
+                log.push(c);
+            }
+        }
+    }
+
+    /// Domain conditions of `base^exp` (negative exponent: base ≠ 0;
+    /// even root: base ≥ 0, or > 0 when also negative).
+    fn note_pow_domain(&mut self, base: &Sym, exp: &Sym) {
+        let Some(r) = exp.as_rational() else { return };
+        let even_root = (r.denom() % 2u32).is_zero();
+        let negative = r < num_rational::BigRational::zero();
+        match (even_root && !self.opts.complex, negative) {
+            (true, true) => self.note_domain(base, CmpOp::Gt),
+            (true, false) => self.note_domain(base, CmpOp::Ge),
+            (false, true) => self.note_domain(base, CmpOp::Ne),
+            (false, false) => {}
+        }
+    }
+
+    /// Domain conditions of an elementary function applied to `a`.
+    fn note_call_domain(&mut self, name: &str, a: &[Sym]) {
+        let Some(u) = a.first() else { return };
+        let real = !self.opts.complex;
+        match name {
+            "ln" | "log" if real => self.note_domain(u, CmpOp::Gt),
+            "ln" | "log" => self.note_domain(u, CmpOp::Ne),
+            "sqrt" if real => self.note_domain(u, CmpOp::Ge),
+            "root" => {
+                if let Some(n) = a.get(1) {
+                    self.note_pow_domain(u, &n.recip());
+                }
+            }
+            "tan" | "sec" => self.note_domain(&u.apply(cas::Func::Cos), CmpOp::Ne),
+            "csc" | "cot" => self.note_domain(&u.apply(cas::Func::Sin), CmpOp::Ne),
+            "csch" | "coth" => self.note_domain(u, CmpOp::Ne),
+            "asin" | "acos" if real => {
+                self.note_domain(&(u + Sym::one()), CmpOp::Ge);
+                self.note_domain(&(u - Sym::one()), CmpOp::Le);
+            }
+            "acosh" if real => self.note_domain(&(u - Sym::one()), CmpOp::Ge),
+            "atanh" if real => {
+                self.note_domain(&(u + Sym::one()), CmpOp::Gt);
+                self.note_domain(&(u - Sym::one()), CmpOp::Lt);
+            }
+            _ => {}
         }
     }
 
@@ -572,17 +654,34 @@ fn eq_sym(v: &Value, span: Span) -> EvalResult<Option<Sym>> {
 }
 
 pub(super) fn b_solve(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> EvalResult<Value> {
+    let conds = ev.pending_domain.take().unwrap_or_default();
     if let Value::List(eqs) = first(&args) {
         return solve_system(ev, eqs, args.get(1), span);
     }
     let eq = match eq_sym(first(&args), span)? {
         Some(s) => s,
-        // A comparison that evaluated to true/false.
+        // A comparison that evaluated to true/false: an identity holds on
+        // the domain of the original expression (`x/x > 0` needs x ≠ 0).
         None => {
-            return Ok(match first(&args) {
-                Value::Bool(true) => Value::Bool(true),
-                _ => Value::List(Vec::new()),
-            });
+            if let Value::Bool(true) = first(&args) {
+                let x = match args.get(1) {
+                    Some(v) => Some(var_name(v, span)?),
+                    None => {
+                        let mut vars = std::collections::BTreeSet::new();
+                        for c in &conds {
+                            vars.extend(c.free_vars());
+                        }
+                        (vars.len() == 1).then(|| vars.into_iter().next().expect("one"))
+                    }
+                };
+                if let Some(x) = x
+                    && let Ok(Some(set)) = cs::domain_set(&conds, &x)
+                {
+                    return Ok(Value::List(set.into_iter().map(Value::sym).collect()));
+                }
+                return Ok(Value::Bool(true));
+            }
+            return Ok(Value::List(Vec::new()));
         }
     };
     let x = opt_var(&args, 1, &eq, span)?;
@@ -600,7 +699,7 @@ pub(super) fn b_solve(ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> E
         complex: ev.opts.complex,
         domain,
     };
-    match cs::solve(&eq, &x, &opts).map_err(|e| solve_err(e, span))? {
+    match cs::solve_in_domain(&eq, &x, &opts, &conds).map_err(|e| solve_err(e, span))? {
         cs::Solution::All => Ok(Value::Bool(true)),
         cs::Solution::Values(v) | cs::Solution::Intervals(v) => {
             let mut out = Vec::with_capacity(v.len());
@@ -879,8 +978,81 @@ pub(super) fn b_limit(_ev: &mut Evaluator<'_>, args: Vec<Value>, span: Span) -> 
             ));
         }
     };
+    let conds = _ev.pending_domain.take().unwrap_or_default();
+    let dir = if _ev.opts.complex {
+        dir
+    } else {
+        match domain_direction(&conds, &x, &point, dir, span) {
+            Err(e) if e.message == ISOLATED => {
+                let crate::cas::Point::Finite(a) = &point else {
+                    unreachable!("finite point")
+                };
+                let v = cas::simplify(&f.subs(&x, a));
+                if v.has_undefined() || !v.is_constant() {
+                    return Err(EvalError::other(
+                        format!(
+                            "{x} = {a} is an isolated point of the domain; the expression has no limit there"
+                        ),
+                        span,
+                    ));
+                }
+                return _ev.sym_result(v, true, span);
+            }
+            r => r?,
+        }
+    };
     let r = limit(&f, &x, &point, dir).map_err(|e| EvalError::other(e.0, span))?;
     Ok(Value::sym(r.to_sym()))
+}
+
+/// Marker error of [`domain_direction`]: the point is in the domain but
+/// has no neighbourhood in it.
+const ISOLATED: &str = "\u{1}isolated point";
+
+/// The side(s) of a finite limit point inside the domain of the original
+/// expression: a two-sided limit becomes one-sided at a domain boundary
+/// (`limit(ln x, x, 0)` is the limit from the right); a point with no
+/// side in the domain is an error.
+fn domain_direction(
+    conds: &[Sym],
+    x: &str,
+    point: &crate::cas::Point,
+    dir: crate::cas::Dir,
+    span: Span,
+) -> EvalResult<crate::cas::Dir> {
+    use crate::cas::{Dir, Point};
+    let Point::Finite(a) = point else {
+        return Ok(dir);
+    };
+    if conds.is_empty() || !a.is_constant() {
+        return Ok(dir);
+    }
+    let Some(t) = cas::approx_f64(a) else {
+        return Ok(dir);
+    };
+    let side = |s: f64| {
+        [1e-6, 1e-9]
+            .iter()
+            .all(|d| cs::domain_holds_at(conds, x, t + s * d * t.abs().max(1.0)))
+    };
+    let (left, right) = (side(-1.0), side(1.0));
+    let outside = |what: &str| {
+        Err(EvalError::other(
+            format!("the expression is not defined {what} {x} = {a}"),
+            span,
+        ))
+    };
+    match dir {
+        Dir::Both if left && right => Ok(Dir::Both),
+        Dir::Both if right => Ok(Dir::Plus),
+        Dir::Both if left => Ok(Dir::Minus),
+        // An isolated point of the domain (√(−x²) at 0): the value there.
+        Dir::Both if cs::domain_holds_at(conds, x, t) => Err(EvalError::other(ISOLATED, span)),
+        Dir::Both => outside("near"),
+        Dir::Plus if !right => outside("to the right of"),
+        Dir::Minus if !left => outside("to the left of"),
+        d => Ok(d),
+    }
 }
 
 /// `series(f, x, a, n)`: Taylor/Laurent polynomial with terms of order

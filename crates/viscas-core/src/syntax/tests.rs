@@ -635,6 +635,21 @@ fn logic_and_comparisons() {
     ]);
 }
 
+/// `name(…)` is always a call in the tree, with or without a space, and
+/// binds tighter than `^` and `!`; the evaluator turns a call of a
+/// non-function into a product and then applies `^`/`!` to the argument
+/// only (`x (y + 1)^2` = `x·(y + 1)^2`).
+#[test]
+fn call_or_product_tree() {
+    check_exprs(&[
+        ("x (y+1)", "(call x (+ y 1))"),
+        ("x(y+1)", "(call x (+ y 1))"),
+        ("x (y+1)^2", "(^ (call x (+ y 1)) 2)"),
+        ("a (b)!", "(! (call a b))"),
+        ("2 (x+1)^2", "(* 2 (^ (+ x 1) 2))"),
+    ]);
+}
+
 #[test]
 fn implicit_multiplication() {
     check_exprs(&[

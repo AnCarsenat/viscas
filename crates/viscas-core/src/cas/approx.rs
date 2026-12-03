@@ -81,6 +81,7 @@ pub fn apply(f: Func, x: &Number, prec: Precision) -> R<Number> {
         Func::Floor => x.floor(),
         Func::Ceil => x.ceil(),
         Func::Gamma => x.gamma(prec),
+        Func::Zeta => x.zeta(prec),
     }
 }
 
@@ -203,6 +204,7 @@ pub fn eval_f64(s: &Sym, var: &str, x: f64) -> f64 {
                 Func::Floor => a.floor(),
                 Func::Ceil => a.ceil(),
                 Func::Gamma => crate::number::gamma_f64(a),
+                Func::Zeta => crate::number::zeta_f64(a),
             }
         }
     }

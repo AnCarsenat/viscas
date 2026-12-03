@@ -46,7 +46,7 @@ static BERNOULLI: Mutex<Vec<BigRational>> = Mutex::new(Vec::new());
 
 /// `B_{2k}` for `k = 0..count`, from the recurrence
 /// `Σ_{j=0}^{m} C(m+1, j) B_j = 0` (odd `B_j` vanish except `B_1 = -1/2`).
-fn bernoulli_even(count: usize) -> NumResult<Vec<BigRational>> {
+pub(crate) fn bernoulli_even(count: usize) -> NumResult<Vec<BigRational>> {
     let mut cache = BERNOULLI.lock().unwrap_or_else(|e| e.into_inner());
     if cache.is_empty() {
         cache.push(BigRational::one());

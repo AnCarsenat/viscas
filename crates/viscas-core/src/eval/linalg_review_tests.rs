@@ -107,7 +107,7 @@ fn numeric_eigenvectors() {
 fn side_conditions_reported() {
     assert_eq!(
         ev("linsolve([[a, 1], [1, -1]], [1, 0])"),
-        "[1/(a + 1), 1/(a + 1), a + 1 ≠ 0]"
+        "[1/(a + 1), 1/(a + 1), a + 1 ≠ 0, \"singular when a + 1 = 0\"]"
     );
 }
 

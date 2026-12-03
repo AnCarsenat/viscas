@@ -70,6 +70,15 @@ pub struct Evaluator<'a> {
     /// Symbolic mode (arguments of CAS functions): unknown names are
     /// symbols and functions stay exact.
     pub(crate) symbolic: bool,
+    /// While the equation argument of a domain-aware CAS builtin
+    /// (`solve`, `limit`) is evaluated: the domain conditions of the
+    /// original expression (`d ≠ 0` for every symbolic denominator,
+    /// `u > 0` for logarithms, `r ≥ 0` for even roots), recorded before
+    /// the canonical constructors fold them away (`x/x = 1`).
+    pub(crate) domain_log: Option<Vec<crate::cas::Sym>>,
+    /// The domain conditions of the call being dispatched, taken by the
+    /// builtin.
+    pub(crate) pending_domain: Option<Vec<crate::cas::Sym>>,
     _guard: Option<InterruptGuard>,
 }
 
@@ -100,6 +109,8 @@ impl<'a> Evaluator<'a> {
             captured: Arc::new(Vec::new()),
             pi: None,
             symbolic: false,
+            domain_log: None,
+            pending_domain: None,
             _guard: guard,
         }
     }
@@ -380,6 +391,15 @@ impl<'a> Evaluator<'a> {
     fn eval_ident(&mut self, name: &str, span: Span) -> EvalResult<Value> {
         let name = canonical_name(name);
         if let Some(v) = self.lookup_known(name, span)? {
+            if let Value::Expr(s) = &v
+                && let Some(log) = &mut self.domain_log
+            {
+                for c in s.domain() {
+                    if !log.contains(c) {
+                        log.push(c.clone());
+                    }
+                }
+            }
             return Ok(v);
         }
         if let Some(pieces) = self.split_name(name) {
@@ -543,11 +563,59 @@ impl<'a> Evaluator<'a> {
         Ok(acc)
     }
 
+    /// `name(arg)` whose callee is not a function: the parser always builds
+    /// a call (it binds tighter than `^` and `!`), but it means
+    /// `name·arg`, so a following `^`/`!` applies to `arg` alone. Returns
+    /// `(callee, arg)` in that case.
+    fn product_call<'e>(&mut self, e: &'e Expr) -> EvalResult<Option<(&'e Expr, &'e Expr)>> {
+        let ExprKind::Call { callee, args } = &*e.kind else {
+            return Ok(None);
+        };
+        let ExprKind::Ident(name) = &*callee.kind else {
+            return Ok(None);
+        };
+        if args.len() != 1 {
+            return Ok(None);
+        }
+        let name = canonical_name(name);
+        let product = match self.lookup_known(name, callee.span)? {
+            Some(Value::Function(_)) => false,
+            Some(_) => true,
+            None => self.symbolic && !name.starts_with("log_") && self.split_name(name).is_none(),
+        };
+        Ok(product.then_some((callee, &args[0])))
+    }
+
     #[inline(never)]
     fn eval_postfix(&mut self, op: PostfixOp, expr: &Expr, span: Span) -> EvalResult<Value> {
+        if let Some((callee, arg)) = self.product_call(expr)? {
+            // `x (3)!` is `x·3!` when x is not a function.
+            let c = self.eval(callee)?;
+            let inner = Expr::new(
+                ExprKind::Postfix {
+                    op,
+                    expr: arg.clone(),
+                },
+                span,
+            );
+            let p = self.eval(&inner)?;
+            return self.arith(Arith::Mul, c, p, span);
+        }
         let v = self.eval(expr)?;
         match op {
             PostfixOp::Factorial => {
+                // A symbolic argument stays exact: n! = Γ(n + 1).
+                if let Value::Expr(s) = &v
+                    && !self.opts.float64
+                    && !s.sym().is_rel()
+                    && !s.sym().is_constant()
+                {
+                    let g = crate::cas::Sym::func(
+                        crate::cas::Func::Gamma,
+                        s.sym() + crate::cas::Sym::one(),
+                    );
+                    return self.sym_result(g, false, span);
+                }
                 let prec = self.opts.precision;
                 self.map_num(&v, span, &|n| n.factorial(prec))
             }
@@ -671,6 +739,16 @@ impl<'a> Evaluator<'a> {
                 "units are not supported yet (planned milestone)",
                 span,
             ));
+        }
+        if op == BinOp::Pow
+            && let Some((callee, arg)) = self.product_call(lhs)?
+        {
+            // `x (y + 1)^2` is `x·(y + 1)^2` when x is not a function.
+            let c = self.eval(callee)?;
+            let base = self.eval(arg)?;
+            let e = self.eval(rhs)?;
+            let p = self.arith(Arith::Pow, base, e, span)?;
+            return self.arith(Arith::Mul, c, p, span);
         }
         let a = self.eval(lhs)?;
         let b = self.eval(rhs)?;
@@ -1069,8 +1147,14 @@ impl<'a> Evaluator<'a> {
             if b.name == "steps" {
                 return self.eval_steps(args, span);
             }
-            let argv = self.eval_symbolic_args(b, args)?;
-            return self.call_function(f, argv, span);
+            // The domain recorded for this call is consumed by the
+            // builtin; it never outlives the call (errors included).
+            self.pending_domain = None;
+            let r = self
+                .eval_symbolic_args(b, args)
+                .and_then(|argv| self.call_function(f, argv, span));
+            self.pending_domain = None;
+            return r;
         }
         let argv = self.eval_args(args)?;
         match v {
@@ -1431,7 +1515,15 @@ impl<'a> Evaluator<'a> {
         match &*lhs.kind {
             ExprKind::Ident(name) => {
                 let name = canonical_name(name);
-                let v = self.eval(&body)?;
+                // Keep the domain of the original expression with a
+                // symbolic value (`g := simplify(x^2/x)` needs x ≠ 0).
+                let outer = self.domain_log.replace(Vec::new());
+                let r = self.eval(&body);
+                let conds = std::mem::replace(&mut self.domain_log, outer).unwrap_or_default();
+                let v = match r? {
+                    Value::Expr(s) if !conds.is_empty() => Value::Expr(s.with_domain(conds)),
+                    v => v,
+                };
                 if !(with_eq && self.set_local(name, v.clone())) {
                     self.define_global(name, v.clone(), lhs.span)?;
                 }

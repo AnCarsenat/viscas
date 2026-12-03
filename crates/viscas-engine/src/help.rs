@@ -69,6 +69,7 @@ pub static FUNCTION_HELP: &[HelpEntry] = &[
     h("lcm", "lcm(a, b, …)", "least common multiple"),
     h("fact", "fact(n)", "factorial (also n!)"),
     h("gamma", "gamma(x)", "gamma function Γ(x)"),
+    h("zeta", "zeta(s)", "Riemann zeta function ζ(s)"),
     h("binom", "binom(n, k)", "binomial coefficient"),
     h("perm", "perm(n, k)", "k-permutations of n"),
     h("isprime", "isprime(n)", "primality test"),

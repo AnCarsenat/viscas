@@ -324,10 +324,127 @@ pub fn inverse(m: &Mat) -> R<Option<Mat>> {
     ))
 }
 
+// ----- side conditions -----------------------------------------------------------
+
+/// Side conditions of a symbolic computation: `assume` are relations
+/// `f ≠ 0` under which the result holds; `singular` lists the `f` whose
+/// vanishing makes the (square) matrix singular.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Conditions {
+    pub assume: Vec<Sym>,
+    pub singular: Vec<Sym>,
+}
+
+impl Conditions {
+    pub fn is_empty(&self) -> bool {
+        self.assume.is_empty()
+    }
+}
+
+/// `f ≠ 0` for every non-constant factor of the numerator of `d`.
+fn nonzero_factors(d: &Sym) -> Vec<Sym> {
+    let mut out = Vec::new();
+    assume(&mut out, d);
+    out
+}
+
+fn condition_expr(c: &Sym) -> Option<&Sym> {
+    match c.node() {
+        Node::Rel(items, _) => items.first(),
+        _ => None,
+    }
+}
+
+/// The side conditions of a result computed with symbolic `pivots`
+/// assumed nonzero. For a square matrix of full rank the exact condition
+/// `det ≠ 0` (factored) replaces the pivot assumptions, and every
+/// condition dividing the determinant is reported as a singular case.
+pub fn conditions(m: &Mat, pivots: &[Sym], full_rank: bool) -> R<Conditions> {
+    let square = !m.is_empty() && m.iter().all(|r| r.len() == m.len());
+    let symbolic = m.iter().flatten().any(|s| !s.is_constant());
+    if !symbolic || (pivots.is_empty() && !full_rank) {
+        return Ok(Conditions {
+            assume: pivots.to_vec(),
+            singular: Vec::new(),
+        });
+    }
+    if !square {
+        return Ok(Conditions {
+            assume: pivots.to_vec(),
+            singular: Vec::new(),
+        });
+    }
+    let d = det(m)?;
+    let assume_list = if full_rank {
+        nonzero_factors(&d)
+    } else {
+        pivots.to_vec()
+    };
+    let (dn, _) = numer_denom(&d);
+    let mut singular = Vec::new();
+    if !dn.is_exact_zero() {
+        for c in &assume_list {
+            let Some(f) = condition_expr(c) else { continue };
+            let (_, rest) = numer_denom(&cancel(&(&dn / f)));
+            if rest.is_constant() && !singular.contains(f) {
+                singular.push(f.clone());
+            }
+        }
+    }
+    if !singular.is_empty() {
+        record("singular when", || {
+            (
+                d.clone(),
+                Sym::raw_add(
+                    singular
+                        .iter()
+                        .map(|f| Sym::eq(f.clone(), Sym::zero()))
+                        .collect(),
+                ),
+            )
+        });
+    }
+    Ok(Conditions {
+        assume: assume_list,
+        singular,
+    })
+}
+
+/// Inverse with its side conditions (`det ≠ 0` factors), `Ok(None)` if
+/// singular.
+pub fn inverse_full(m: &Mat) -> R<Option<(Mat, Conditions)>> {
+    let Some(inv) = inverse(m)? else {
+        return Ok(None);
+    };
+    let conds = conditions(m, &[], true)?;
+    Ok(Some((inv, conds)))
+}
+
+/// Reduced row echelon form, pivot columns and side conditions.
+pub fn rref_conditions(m: &Mat) -> R<(Mat, Vec<usize>, Conditions)> {
+    let red = rref_full(m)?;
+    let n = m.len();
+    let full = m.iter().all(|r| r.len() == n) && red.pivots.len() == n;
+    let conds = conditions(m, &red.assumptions, full)?;
+    Ok((red.rref, red.pivots, conds))
+}
+
+/// Basis of the nullspace with its side conditions.
+pub fn nullspace_full(m: &Mat) -> R<(Vec<Vec<Sym>>, Conditions)> {
+    let red = rref_full(m)?;
+    let n = m.len();
+    let full = m.iter().all(|r| r.len() == n) && red.pivots.len() == n;
+    let conds = conditions(m, &red.assumptions, full)?;
+    Ok((nullspace_of(m, &red), conds))
+}
+
 /// Basis of the nullspace (vectors as lists).
 pub fn nullspace(m: &Mat) -> R<Vec<Vec<Sym>>> {
+    Ok(nullspace_of(m, &rref_full(m)?))
+}
+
+fn nullspace_of(m: &Mat, red: &Reduced) -> Vec<Vec<Sym>> {
     let cols = m.first().map_or(0, |r| r.len());
-    let red = rref_full(m)?;
     let mut out = Vec::new();
     for free in (0..cols).filter(|c| !red.pivots.contains(c)) {
         let mut v = vec![Sym::zero(); cols];
@@ -337,15 +454,18 @@ pub fn nullspace(m: &Mat) -> R<Vec<Vec<Sym>>> {
         }
         out.push(v);
     }
-    Ok(out)
+    out
 }
 
 /// Solution of `A x = b`.
 pub struct LinSolution {
     /// Parametric in `t_1, t_2, …` when underdetermined.
     pub x: Vec<Sym>,
-    /// Conditions such as `a + 1 ≠ 0` (symbolic pivots).
+    /// Conditions such as `a + 1 ≠ 0` (symbolic pivots, or `det A ≠ 0`
+    /// for a square system with a unique solution).
     pub assumptions: Vec<Sym>,
+    /// Expressions whose vanishing makes `A` singular.
+    pub singular: Vec<Sym>,
 }
 
 /// `Ok(None)` when inconsistent.
@@ -383,9 +503,12 @@ pub fn linsolve(a: &Mat, b: &[Sym]) -> R<Option<LinSolution>> {
         }
         x[pc] = tidy(&v);
     }
+    let unique = free.is_empty() && a.len() == cols;
+    let conds = conditions(a, &red.assumptions, unique)?;
     Ok(Some(LinSolution {
         x,
-        assumptions: red.assumptions,
+        assumptions: conds.assume,
+        singular: conds.singular,
     }))
 }
 
@@ -471,7 +594,14 @@ pub type Eigen = (Sym, usize, Vec<Vec<Sym>>);
 /// Eigenvalues with multiplicities and eigenvector bases. Inexact
 /// eigenvalues get numeric eigenvectors (checked: `‖Av − λv‖` small).
 pub fn eigenvectors(m: &Mat, complex: bool) -> R<Vec<Eigen>> {
+    Ok(eigenvectors_full(m, complex)?.0)
+}
+
+/// [`eigenvectors`] with the conditions assumed by symbolic pivots of
+/// `A − λI` (`a − b ≠ 0` for a basis that degenerates when a = b).
+pub fn eigenvectors_full(m: &Mat, complex: bool) -> R<(Vec<Eigen>, Vec<Sym>)> {
     let vals = eigenvalues(m, complex)?;
+    let mut assumptions: Vec<Sym> = Vec::new();
     let mut out: Vec<Eigen> = Vec::new();
     for v in vals {
         if let Some(e) = out.iter_mut().find(|e| e.0 == v) {
@@ -481,14 +611,20 @@ pub fn eigenvectors(m: &Mat, complex: bool) -> R<Vec<Eigen>> {
         let basis = if v.has_float() || m.iter().flatten().any(Sym::has_float) {
             vec![numeric_eigenvector(m, &v)?]
         } else {
-            nullspace(&shifted(m, &v))?
+            let red = rref_full(&shifted(m, &v))?;
+            for c in &red.assumptions {
+                if !assumptions.contains(c) {
+                    assumptions.push(c.clone());
+                }
+            }
+            nullspace_of(m, &red)
         };
         if basis.is_empty() {
             return Err("eigenvectors unavailable for this eigenvalue".into());
         }
         out.push((v, 1, basis));
     }
-    Ok(out)
+    Ok((out, assumptions))
 }
 
 // ----- numeric eigenvectors ----------------------------------------------------------

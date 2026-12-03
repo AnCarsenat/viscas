@@ -234,6 +234,8 @@ mod calculus_cas_tests;
 #[cfg(test)]
 mod calculus_review_tests;
 #[cfg(test)]
+mod cas_gaps_tests;
+#[cfg(test)]
 mod cas_tests;
 #[cfg(test)]
 mod linalg_review_tests;
@@ -241,7 +243,6 @@ mod linalg_review_tests;
 mod linalg_tests;
 #[cfg(test)]
 mod tests;
-
 pub use builtins::{ALIASES, BUILTINS, Builtin, BuiltinFn};
 pub use catalog::{Category, FnDoc, catalog, function_doc};
 pub use env::{AngleUnit, CONSTANTS, Env, EvalOptions, Resolver, canonical_name, is_reserved};

@@ -61,7 +61,8 @@ fn non_analytic_points() {
     );
     assert_eq!(ev("limit(abs(x)/x, x, 0, \"+\")"), "1");
     assert_eq!(ev("limit(abs(x)/x, x, 0, \"-\")"), "-1");
-    assert!(err("limit(ln(x), x, 0)").message.contains("does not exist"));
+    // The domain of ln is x > 0: the limit at 0 is taken from the right.
+    assert_eq!(ev("limit(ln(x), x, 0)"), "-∞");
     assert_eq!(ev("limit(ln(x), x, 0, \"+\")"), "-∞");
     assert_eq!(ev("limit(ln(x^2), x, 0)"), "-∞");
 }

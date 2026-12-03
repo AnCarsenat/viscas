@@ -39,7 +39,11 @@ pub fn from_expr(e: &Expr) -> Result<Sym, String> {
             op: BinOp::Pow,
             lhs,
             rhs,
-        } => Sym::pow(from_expr(lhs)?, from_expr(rhs)?),
+        } => match product_call(lhs) {
+            // `x (y + 1)^2` = x·(y + 1)^2
+            Some((name, arg)) => Sym::var(name) * Sym::pow(from_expr(arg)?, from_expr(rhs)?),
+            None => Sym::pow(from_expr(lhs)?, from_expr(rhs)?),
+        },
         ExprKind::Add(terms) => {
             let mut v = Vec::with_capacity(terms.len());
             for t in terms {
@@ -55,6 +59,10 @@ pub fn from_expr(e: &Expr) -> Result<Sym, String> {
                 v.push(if f.op == MulOp::Div { s.recip() } else { s });
             }
             Sym::mul(v)
+        }
+        ExprKind::Call { .. } if product_call(e).is_some() => {
+            let (name, arg) = product_call(e).expect("checked");
+            Sym::var(name) * from_expr(arg)?
         }
         ExprKind::Call { callee, args } => {
             let ExprKind::Ident(name) = &*callee.kind else {
@@ -78,6 +86,22 @@ pub fn from_expr(e: &Expr) -> Result<Sym, String> {
         }
         _ => return Err("expression is not algebraic".into()),
     })
+}
+
+/// `x(arg)` where `x` is not a known function (nor `π`, `e`, `i`): a
+/// product `x·arg`. Returns the variable name and the argument.
+fn product_call(e: &Expr) -> Option<(&str, &Expr)> {
+    let ExprKind::Call { callee, args } = &*e.kind else {
+        return None;
+    };
+    let ExprKind::Ident(name) = &*callee.kind else {
+        return None;
+    };
+    let name = canonical_name(name);
+    let known = apply_named(name, &[Sym::var("_probe")]).is_some()
+        || apply_named(name, &[Sym::var("_probe"), Sym::var("_probe")]).is_some()
+        || matches!(name, "π" | "τ" | "e" | "i");
+    (args.len() == 1 && !known).then(|| (name, &args[0]))
 }
 
 /// Applies a builtin by name to symbolic arguments (`sqrt`, `exp`,

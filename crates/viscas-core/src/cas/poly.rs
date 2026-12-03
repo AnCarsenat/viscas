@@ -1,6 +1,7 @@
 //! Dense univariate polynomials over ℚ: arithmetic, gcd, square-free
-//! decomposition, rational roots, factorization over ℤ (rational roots +
-//! Kronecker's method for small degrees) and numeric roots (Aberth).
+//! decomposition, rational roots, factorization over ℤ (rational roots,
+//! Berlekamp–Zassenhaus, Kronecker's method as a fallback) and numeric
+//! roots (Aberth).
 
 use num_bigint::BigInt;
 use num_integer::Integer as _;
@@ -272,24 +273,33 @@ impl Poly {
 
     /// Factorization over ℚ: `(constant, [(irreducible primitive integer
     /// factor with positive lead, multiplicity)])`, factors sorted by
-    /// degree. Factors of degree > `KRONECKER_MAX_DEGREE` (12) that could not
-    /// be split are returned as they are.
+    /// degree. Usually complete (Berlekamp–Zassenhaus up to degree 64,
+    /// then Kronecker's method up to degree 12), but both are budgeted: a
+    /// factor whose search was cut short is returned as it is and may still
+    /// be reducible — see [`Poly::factor_checked`].
     pub fn factor(&self) -> (BigRational, Vec<(Poly, usize)>) {
+        let (k, fs) = self.factor_checked();
+        (k, fs.into_iter().map(|(f, m, _)| (f, m)).collect())
+    }
+
+    /// [`Poly::factor`] with each factor flagged `true` when it is proven
+    /// irreducible (`false`: a budget ended the search).
+    pub fn factor_checked(&self) -> (BigRational, Vec<(Poly, usize, bool)>) {
         let (content, _) = self.primitive();
-        let mut out: Vec<(Poly, usize)> = Vec::new();
+        let mut out: Vec<(Poly, usize, bool)> = Vec::new();
         if self.deg() == 0 {
             return (self.lead(), out);
         }
         for (sf, mult) in self.square_free() {
             let (_, prim) = sf.primitive();
-            for f in factor_square_free(&prim) {
-                out.push((f, mult));
+            for (f, proven) in factor_square_free(&prim) {
+                out.push((f, mult, proven));
             }
         }
         // The constant: content of self divided by the product of the
         // primitive factors' leading coefficients' contribution.
         let mut prod = Poly::constant(q(1));
-        for (f, m) in &out {
+        for (f, m, _) in &out {
             prod = prod.mul(&f.pow(*m));
         }
         let k = self.lead() / prod.lead();
@@ -411,8 +421,9 @@ pub fn divisors(n: &BigInt) -> Option<Vec<BigInt>> {
     Some(out)
 }
 
-/// Irreducible factors of a primitive square-free integer polynomial.
-fn factor_square_free(f: &Poly) -> Vec<Poly> {
+/// Factors of a primitive square-free integer polynomial, each flagged
+/// `true` when proven irreducible.
+fn factor_square_free(f: &Poly) -> Vec<(Poly, bool)> {
     let mut out = Vec::new();
     let mut rest = f.clone();
     // Linear factors from rational roots.
@@ -426,28 +437,40 @@ fn factor_square_free(f: &Poly) -> Vec<Poly> {
         let (quo, rem) = rest.divrem(&lin);
         if rem.is_zero() {
             rest = quo;
-            out.push(lin);
+            out.push((lin, true));
         }
     }
     if rest.deg() >= 1 {
         let (_, prim) = rest.primitive();
         if prim.deg() >= 4 {
-            out.extend(kronecker(&prim));
+            // Zassenhaus (modular factorization, Hensel lifting,
+            // recombination); Kronecker when its budgets are exceeded.
+            match super::zassenhaus::factor_zassenhaus(&prim) {
+                Some(fs) => out.extend(fs.into_iter().map(|f| (f, true))),
+                None => out.extend(kronecker(&prim)),
+            }
         } else {
-            out.push(prim);
+            // Degree ≤ 3 without rational roots is irreducible.
+            out.push((prim, true));
         }
     }
     out
 }
 
-/// Kronecker's method: splits off factors of degree ≤ n/2.
-fn kronecker(f: &Poly) -> Vec<Poly> {
+/// Kronecker's method: splits off factors of degree ≤ n/2. Each factor
+/// is flagged `true` when proven irreducible (`false` when a budget ended
+/// the search or the degree is beyond the method's limit).
+fn kronecker(f: &Poly) -> Vec<(Poly, bool)> {
     let n = f.deg();
-    if !(4..=KRONECKER_MAX_DEGREE).contains(&n) {
-        return vec![f.clone()];
+    if n <= 3 {
+        return vec![(f.clone(), true)];
     }
+    if n > KRONECKER_MAX_DEGREE {
+        return vec![(f.clone(), false)];
+    }
+    let mut gave_up = false;
     for d in 2..=n / 2 {
-        if let Some(g) = kronecker_find(f, d) {
+        if let Some(g) = kronecker_find(f, d, &mut gave_up) {
             let (h, _) = f.divrem(&g);
             let (_, h) = h.primitive();
             let (_, g) = g.primitive();
@@ -456,10 +479,16 @@ fn kronecker(f: &Poly) -> Vec<Poly> {
             return out;
         }
     }
-    vec![f.clone()]
+    vec![(f.clone(), !gave_up)]
 }
 
-fn kronecker_find(f: &Poly, d: usize) -> Option<Poly> {
+/// A factor of degree `d`, or `None`; sets `gave_up` when a budget (not
+/// the search) ended it.
+fn kronecker_find(f: &Poly, d: usize, gave_up: &mut bool) -> Option<Poly> {
+    let mut give_up = || {
+        *gave_up = true;
+        None
+    };
     // Points with few divisors of f(a).
     let mut cands: Vec<(usize, BigInt, Vec<BigInt>)> = Vec::new();
     for a in -12i64..=12 {
@@ -467,11 +496,13 @@ fn kronecker_find(f: &Poly, d: usize) -> Option<Poly> {
         if v.is_zero() {
             continue;
         }
-        let ds = divisors(&v)?;
+        let Some(ds) = divisors(&v) else {
+            return give_up();
+        };
         cands.push((ds.len(), BigInt::from(a), ds));
     }
     if cands.len() < d + 1 {
-        return None;
+        return give_up();
     }
     cands.sort_by_key(|c| c.0);
     let pts: Vec<(BigInt, Vec<BigInt>)> = cands
@@ -482,14 +513,19 @@ fn kronecker_find(f: &Poly, d: usize) -> Option<Poly> {
     let mut total: usize = 1;
     for (k, (_, ds)) in pts.iter().enumerate() {
         let m = if k == 0 { ds.len() } else { 2 * ds.len() };
-        total = total.checked_mul(m)?;
+        let Some(t) = total.checked_mul(m) else {
+            return give_up();
+        };
+        total = t;
     }
     if total > KRONECKER_MAX_TRIES {
-        return None;
+        return give_up();
     }
     let mut idx = vec![0usize; d + 1];
     loop {
-        crate::number::check_interrupt().ok()?;
+        if crate::number::check_interrupt().is_err() {
+            return give_up();
+        }
         // Values: first point positive divisor (fixes the overall sign).
         let vals: Vec<BigRational> = pts
             .iter()

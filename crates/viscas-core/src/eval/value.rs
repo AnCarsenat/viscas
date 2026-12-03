@@ -46,6 +46,12 @@ pub enum Value {
 pub struct SymValue {
     sym: Sym,
     approx: std::sync::Arc<std::sync::OnceLock<Option<Number>>>,
+    /// Domain conditions (`f op 0` relations) of the original expression
+    /// of a stored definition (`g := simplify(x^2/x)` is `x` with
+    /// `x ≠ 0`), applied when `solve`/`limit` reference the name. A
+    /// definition that folds to a plain number (`g := expand(x/x)` = 1)
+    /// is a [`Value::Number`] and keeps no domain.
+    domain: std::sync::Arc<Vec<Sym>>,
 }
 
 impl SymValue {
@@ -53,7 +59,18 @@ impl SymValue {
         SymValue {
             sym,
             approx: std::sync::Arc::new(std::sync::OnceLock::new()),
+            domain: std::sync::Arc::new(Vec::new()),
         }
+    }
+
+    /// The value with the domain conditions of its original expression.
+    pub fn with_domain(mut self, domain: Vec<Sym>) -> SymValue {
+        self.domain = std::sync::Arc::new(domain);
+        self
+    }
+
+    pub fn domain(&self) -> &[Sym] {
+        &self.domain
     }
 
     pub fn sym(&self) -> &Sym {

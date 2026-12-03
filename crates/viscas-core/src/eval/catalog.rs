@@ -414,6 +414,17 @@ static CATALOG: &[FnDoc] = &[
         C::NumberTheory,
     ),
     d(
+        "zeta",
+        &["zeta(s)"],
+        "Riemann zeta function ζ(s): exact at even positive and non-positive integers, numeric otherwise; ζ(1) is a pole",
+        &[
+            ("zeta(2)", "π^2/6"),
+            ("zeta(-1)", "-1/12"),
+            ("zeta(3)", "≈1.20205690316"),
+        ],
+        C::NumberTheory,
+    ),
+    d(
         "binom",
         &["binom(n, k)"],
         "binomial coefficient",
@@ -660,9 +671,10 @@ static CATALOG: &[FnDoc] = &[
             "solve([eq1, eq2], [x, y])",
             "solve(ineq, x)",
         ],
-        "exact solutions of equations, systems and inequalities; a, b restrict to a domain",
+        "exact solutions of equations, systems and inequalities; a, b restrict to a domain. The domain of the original expression is respected (x/x needs x ≠ 0)",
         &[
             ("solve(x^2 = 4, x)", "[-2, 2]"),
+            ("solve(x/x > 0, x)", "[x < 0, x > 0]"),
             ("solve(x^2 - 2 = 0, x)", "[-√2, √2]"),
             ("solve(x^2 < 4, x)", "[-2 < x < 2]"),
             ("solve([x + y = 3, x - y = 1], [x, y])", "[[x = 2, y = 1]]"),
@@ -680,8 +692,15 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "roots",
         &["roots(p)", "roots(p, x)"],
-        "all roots of a polynomial with multiplicity",
-        &[("roots(x^3 - x)", "[-1, 0, 1]")],
+        "all roots of a polynomial with multiplicity: complete factorization over ℚ, exact roots of every factor of degree ≤ 4 (Ferrari for quartics while the radicals stay small) and of binomials a·xⁿ + b; other factors of degree ≥ 5 numerically (≈)",
+        &[
+            ("roots(x^3 - x)", "[-1, 0, 1]"),
+            (
+                "roots(x^4 + 4x - 1)",
+                "[-(√(4√2 - 2) + √2)/2, √(4√2 - 2)/2 - √2/2]",
+            ),
+            ("roots(x^5 - 2)", "[2^(1/5)]"),
+        ],
         C::Solving,
     ),
     with_aliases(
@@ -698,6 +717,8 @@ static CATALOG: &[FnDoc] = &[
                 ("integrate(x^2, x)", "x^3/3"),
                 ("integrate(x e^x, x)", "e^x·(x - 1)"),
                 ("integrate(1/(1 + x^2), x, 0, 1)", "π/4"),
+                ("integrate(1/(x^2 + 1)^2, x)", "atan(x)/2 + x/(2(x^2 + 1))"),
+                ("integrate(1/√(x^2 + 2x + 2), x)", "asinh(x + 1)"),
                 ("integrate(e^(-x), x, 0, ∞)", "1"),
             ],
             C::Calculus,
@@ -707,9 +728,10 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "limit",
         &["limit(f, x, a)", "limit(f, x, a, \"+\")", "limit(f, x, ∞)"],
-        "limit at a point (two-sided or one-sided) or at ±∞; ∞ is a symbol",
+        "limit at a point (two-sided or one-sided) or at ±∞; ∞ is a symbol; at a domain boundary only the side inside the domain counts",
         &[
             ("limit(sin(x)/x, x, 0)", "1"),
+            ("limit(ln(x), x, 0)", "-∞"),
             ("limit((1 + 1/x)^x, x, ∞)", "e"),
             ("limit(1/x, x, 0, \"+\")", "∞"),
         ],
@@ -731,10 +753,14 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "summation",
         &["summation(f, k, a, b)", "∑(k = a, b) f"],
-        "sum with a closed form for symbolic or infinite upper bounds (polynomial, geometric, telescoping)",
+        "sum with a closed form for symbolic or infinite upper bounds (polynomial, geometric, arithmetico-geometric, telescoping, ζ(p) and alternating η(p), power series of exp/sin/cos/sinh/cosh/ln/atan; ln/atan series hold for |x| < 1)",
         &[
             ("summation(k^2, k, 1, n)", "n·(n + 1)(2n + 1)/6"),
             ("summation(1/2^k, k, 1, ∞)", "1"),
+            ("summation(1/k^2, k, 1, ∞)", "π^2/6"),
+            ("summation((-1)^(k+1)/k, k, 1, ∞)", "ln(2)"),
+            ("summation(k/2^k, k, 1, ∞)", "2"),
+            ("summation(x^k/k!, k, 0, ∞)", "e^x"),
         ],
         C::Calculus,
     ),
@@ -761,21 +787,33 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "inv",
         &["inv(A)"],
-        "inverse matrix (exact)",
-        &[("inv([[1, 2], [3, 4]])", "[[-2, 1], [3/2, -1/2]]")],
+        "inverse matrix (exact); symbolic pivots add conditions f ≠ 0 and a note when f = 0 makes the matrix singular",
+        &[
+            ("inv([[1, 2], [3, 4]])", "[[-2, 1], [3/2, -1/2]]"),
+            (
+                "inv([[a, 1], [1, 1]])",
+                "[[1/(a - 1), -1/(a - 1)], [-1/(a - 1), a/(a - 1)], a - 1 ≠ 0, \"singular when a - 1 = 0\"]",
+            ),
+        ],
         C::Matrices,
     ),
     cas(
         "rank",
         &["rank(A)"],
-        "rank",
-        &[("rank([[1, 2], [2, 4]])", "1")],
+        "rank; symbolic pivots add conditions f ≠ 0 and a note when f = 0 makes the matrix singular",
+        &[
+            ("rank([[1, 2], [2, 4]])", "1"),
+            (
+                "rank([[a, 1], [1, 1]])",
+                "[2, a - 1 ≠ 0, \"singular when a - 1 = 0\"]",
+            ),
+        ],
         C::Matrices,
     ),
     cas(
         "rref",
         &["rref(A)"],
-        "reduced row echelon form",
+        "reduced row echelon form; symbolic pivots add conditions f ≠ 0 and a note when f = 0 makes the matrix singular",
         &[("rref([[1, 2, 3], [4, 5, 6]])", "[[1, 0, -1], [0, 1, 2]]")],
         C::Matrices,
     ),
@@ -810,7 +848,7 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "eigenvalues",
         &["eigenvalues(A)"],
-        "eigenvalues with multiplicity (exact via the characteristic polynomial)",
+        "eigenvalues with multiplicity (exact via the fully factored characteristic polynomial; irreducible factors of degree ≥ 5 numerically)",
         &[
             ("eigenvalues([[2, 1], [1, 2]])", "[1, 3]"),
             (
@@ -823,7 +861,7 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "eigenvectors",
         &["eigenvectors(A)"],
-        "[eigenvalue, multiplicity, [basis vectors]] for each eigenvalue",
+        "[eigenvalue, multiplicity, [basis vectors]] for each eigenvalue, then conditions f ≠ 0 assumed by symbolic pivots",
         &[(
             "eigenvectors([[2, 0], [0, 3]])",
             "[[2, 1, [[1, 0]]], [3, 1, [[0, 1]]]]",
@@ -833,8 +871,14 @@ static CATALOG: &[FnDoc] = &[
     cas(
         "linsolve",
         &["linsolve(A, b)"],
-        "solution of A·x = b (parametric in t_1, t_2… when underdetermined, [] when inconsistent)",
-        &[("linsolve([[1, 1], [1, -1]], [3, 1])", "[2, 1]")],
+        "solution of A·x = b (parametric in t_1, t_2… when underdetermined, [] when inconsistent); symbolic pivots add conditions f ≠ 0 and a note when f = 0 makes the matrix singular",
+        &[
+            ("linsolve([[1, 1], [1, -1]], [3, 1])", "[2, 1]"),
+            (
+                "linsolve([[a, 1], [1, -1]], [1, 0])",
+                "[1/(a + 1), 1/(a + 1), a + 1 ≠ 0, \"singular when a + 1 = 0\"]",
+            ),
+        ],
         C::Matrices,
     ),
     cas(

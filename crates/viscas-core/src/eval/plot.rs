@@ -457,6 +457,20 @@ impl Compiler<'_> {
             }
             ExprKind::Binary { op, lhs, rhs } => match op {
                 BinOp::Pow => {
+                    if let Some((callee, arg)) = self.product_call(lhs) {
+                        // `x (y + 1)^2` = x·(y + 1)^2 (x is not a function).
+                        let c = self.num(callee)?;
+                        let pow = Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::Pow,
+                                lhs: arg.clone(),
+                                rhs: rhs.clone(),
+                            },
+                            e.span,
+                        );
+                        let p = self.num(&pow)?;
+                        return Ok(Node::Mul(vec![(false, c), (false, p)].into()));
+                    }
                     let base = self.num(lhs)?;
                     let exp = self.num(rhs)?;
                     // Decide integer / odd-root exponents from the exact value.
@@ -497,6 +511,18 @@ impl Compiler<'_> {
                 }
             }
             ExprKind::Postfix { op, expr } => {
+                if let Some((callee, arg)) = self.product_call(expr) {
+                    let c = self.num(callee)?;
+                    let inner = Expr::new(
+                        ExprKind::Postfix {
+                            op: *op,
+                            expr: arg.clone(),
+                        },
+                        e.span,
+                    );
+                    let p = self.num(&inner)?;
+                    return Ok(Node::Mul(vec![(false, c), (false, p)].into()));
+                }
                 let a = self.num(expr)?;
                 match op {
                     PostfixOp::Factorial => Node::F1(fact_f, Box::new(a)),
@@ -592,6 +618,25 @@ impl Compiler<'_> {
         }
     }
 
+    /// `name(arg)` that [`Self::call`] compiles as a product: `(name, arg)`.
+    fn product_call<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, &'e Expr)> {
+        let ExprKind::Call { callee, args } = &*e.kind else {
+            return None;
+        };
+        let ExprKind::Ident(name) = &*callee.kind else {
+            return None;
+        };
+        if args.len() != 1 {
+            return None;
+        }
+        let name = canonical_name(name);
+        let product = self.lookup_local(name).is_some()
+            || self.var_index(name).is_some()
+            || (builtins::lookup(name).is_none()
+                && matches!(self.env.lookup(name), Some(Value::Number(_))));
+        product.then_some((callee, &args[0]))
+    }
+
     fn product(&mut self, callee: &Expr, args: &[Expr]) -> CResult {
         if args.len() != 1 {
             return Err(Fail::Unsupported);
@@ -640,6 +685,7 @@ impl Compiler<'_> {
             "frac" => one(frac_f),
             "fact" => one(fact_f),
             "gamma" => one(gamma_f),
+            "zeta" => one(crate::number::zeta_f64),
             _ => None,
         };
         if let Some(f) = f1 {

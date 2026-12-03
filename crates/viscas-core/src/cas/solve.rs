@@ -119,6 +119,12 @@ pub fn solve(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
     record("move everything to one side", || {
         (eq.clone(), Sym::eq(f.clone(), Sym::zero()))
     });
+    if !opts.complex
+        && opts.domain.is_none()
+        && let Some(sol) = solve_abs_cases(&abs_normalize(&f), x, opts)?
+    {
+        return Ok(sol);
+    }
     if !f.has_var(x) {
         let z = simplify(&f);
         return match super::approx::sign(&z) {
@@ -144,6 +150,138 @@ pub fn solve(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
         )
     });
     Ok(Solution::Values(sols))
+}
+
+// ----- absolute values ----------------------------------------------------------------
+
+/// `(u^(2k))^r` → `|u|^(2k·r)` (`√(x²) = |x|`), recursively.
+fn abs_normalize(e: &Sym) -> Sym {
+    let m = if e.children().is_empty() {
+        e.clone()
+    } else {
+        e.map(&mut abs_normalize)
+    };
+    if let Node::Pow(b, r) = m.node()
+        && let Node::Pow(u, a) = b.node()
+        && let (Some(a), Some(r)) = (a.as_integer(), r.as_rational())
+        && (&a % 2u32).is_zero()
+        && !r.is_integer()
+    {
+        let e2 = BigRational::from_integer(a) * r;
+        return Sym::pow(Sym::func(Func::Abs, u.clone()), Sym::ratio(e2));
+    }
+    m
+}
+
+fn abs_kernels(e: &Sym, x: &str, out: &mut Vec<Sym>) {
+    if let Node::Fn(Func::Abs, u) = e.node()
+        && u.has_var(x)
+        && !out.contains(e)
+    {
+        out.push(e.clone());
+    }
+    for c in e.children() {
+        abs_kernels(&c, x, out);
+    }
+}
+
+/// Real equations with `|u|` (also `√(u²)`): solve each sign case
+/// `u ≥ 0` / `u < 0`, keep the solutions inside their case, and when a
+/// case holds identically (`|x| = x` for x ≥ 0) return the solution set
+/// as intervals from a sign chart on every case solution and every zero
+/// of the `u`s. `None` when there is no such kernel or a case cannot be
+/// solved (the general solver then tries).
+fn solve_abs_cases(f: &Sym, x: &str, opts: &SolveOptions) -> R<Option<Solution>> {
+    let mut ks = Vec::new();
+    abs_kernels(f, x, &mut ks);
+    if ks.is_empty() || ks.len() > 3 {
+        return Ok(None);
+    }
+    let args: Vec<Sym> = ks
+        .iter()
+        .map(|k| match k.node() {
+            Node::Fn(_, u) => u.clone(),
+            _ => unreachable!("abs kernel"),
+        })
+        .collect();
+    let mut all: Vec<Sym> = Vec::new();
+    let mut kept: Vec<Sym> = Vec::new();
+    let mut identity = false;
+    for mask in 0..(1u32 << ks.len()) {
+        let neg = |i: usize| (mask >> i) & 1 == 1;
+        let mut g = f.clone();
+        for (i, k) in ks.iter().enumerate() {
+            let r = if neg(i) { -&args[i] } else { args[i].clone() };
+            g = g.replace(k, &r);
+        }
+        let mut rest = Vec::new();
+        abs_kernels(&g, x, &mut rest);
+        if !rest.is_empty() {
+            return Ok(None);
+        }
+        let Ok(sol) = solve(&Sym::eq(g, Sym::zero()), x, opts) else {
+            return Ok(None);
+        };
+        match sol {
+            Solution::All => identity = true,
+            Solution::Values(vs) => {
+                for v in vs {
+                    if !v.is_constant() {
+                        return Ok(None);
+                    }
+                    let inside = args.iter().enumerate().all(|(i, u)| {
+                        approx_f64(&u.subs(x, &v)).is_some_and(|t| {
+                            let zero = t.abs() <= 1e-12 * t.abs().max(1.0);
+                            zero || (t < 0.0) == neg(i)
+                        })
+                    });
+                    if inside {
+                        kept.push(v.clone());
+                    }
+                    all.push(v);
+                }
+            }
+            Solution::Intervals(_) => return Ok(None),
+        }
+    }
+    record("cases of the absolute values", || {
+        (Sym::raw_add(ks.clone()), Sym::raw_add(kept.clone()))
+    });
+    if !identity {
+        let ctx = Ctx {
+            complex: false,
+            param: param_name(f),
+        };
+        return Ok(Some(Solution::Values(finalize(f, x, kept, &ctx, None))));
+    }
+    // Every point where f can change between 0 and nonzero: the case
+    // solutions, the zeros of the abs arguments and of f's denominator.
+    let ctx = Ctx {
+        complex: false,
+        param: "k".into(),
+    };
+    let mut pts = all;
+    let mut zs = args.clone();
+    zs.push(numer_denom(f).1);
+    for z in zs {
+        if !z.has_var(x) {
+            continue;
+        }
+        let Ok(cs) = solve_zero(&expand(&z), x, &ctx, 0) else {
+            return Ok(None);
+        };
+        if cs.iter().any(|c| !c.is_constant()) {
+            return Ok(None);
+        }
+        pts.extend(cs);
+    }
+    let rel = Sym::eq(f.clone(), Sym::zero());
+    Ok(Some(
+        match chart(&rel, &[(f.clone(), CmpOp::Eq)], x, Some(&pts))? {
+            Some(v) => Solution::Intervals(v),
+            None => Solution::All,
+        },
+    ))
 }
 
 /// Filters (mode, domain, substitution check), deduplicates and sorts.
@@ -458,7 +596,7 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
     if p.deg() == 0 {
         return out;
     }
-    let (_, facs) = p.factor();
+    let (_, facs) = p.factor_checked();
     if facs.len() > 1 || facs.first().is_some_and(|f| f.1 > 1) {
         record("factor", || {
             let x = Sym::var("x");
@@ -466,7 +604,7 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
                 p.to_sym(&x),
                 Sym::raw_mul(
                     facs.iter()
-                        .map(|(f, m)| {
+                        .map(|(f, m, _)| {
                             if *m == 1 {
                                 f.to_sym(&x)
                             } else {
@@ -478,8 +616,16 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
             )
         });
     }
-    for (f, m) in facs {
-        for r in irreducible_roots(&f, complex) {
+    for (f, m, proven) in facs {
+        // A factor whose factorization search was cut short by a budget
+        // may still be reducible: numeric roots (≈) unless the degree-≤3
+        // formulas apply (valid for any cubic).
+        let roots = if proven || f.deg() <= 3 {
+            irreducible_roots(&f, complex)
+        } else {
+            numeric_roots(&f, complex)
+        };
+        for r in roots {
             out.push((r, m));
         }
     }
@@ -505,8 +651,131 @@ fn irreducible_roots(f: &Poly, complex: bool) -> Vec<Sym> {
             }
             out
         }
+        4 => quartic(f).unwrap_or_else(|| numeric_roots(f, complex)),
+        n if c[1..n].iter().all(|a| a.is_zero()) => binomial_roots(f, complex),
+        // Irreducible factors of degree ≥ 5 have no general formula in
+        // radicals: numeric roots.
         _ => numeric_roots(f, complex),
     }
+}
+
+/// Largest total size of exact quartic roots; larger results are given
+/// numerically.
+const MAX_QUARTIC_SIZE: usize = 160;
+
+/// Ferrari's method for an irreducible quartic: exact roots in radicals
+/// (all four; the caller drops the non-real ones in real mode). `None`
+/// when they would be too large, or as a safeguard when they do not
+/// match the numeric roots.
+fn quartic(f: &Poly) -> Option<Vec<Sym>> {
+    let c = &f.c;
+    let q = |n: i64| BigRational::from_integer(BigInt::from(n));
+    let a4 = &c[4];
+    let (a, b, cc, d) = (&c[3] / a4, &c[2] / a4, &c[1] / a4, &c[0] / a4);
+    // x = y − a/4: y⁴ + p y² + q y + r
+    let a2 = &a * &a;
+    let p = &b - &a2 * q(3) / q(8);
+    let qq = &a2 * &a / q(8) - &a * &b / q(2) + &cc;
+    let r = -(&a2 * &a2) * q(3) / q(256) + &a2 * &b / q(16) - &a * &cc / q(4) + &d;
+    let shift = rq(&(-&a / q(4)));
+    let ys: Vec<Sym> = if qq.is_zero() {
+        let mut out = Vec::new();
+        for y2 in quadratic(&Sym::one(), &rq(&p), &rq(&r)) {
+            let y = y2.sqrt();
+            out.push(-&y);
+            out.push(y);
+        }
+        out
+    } else {
+        // Resolvent cubic 8m³ + 8p m² + (2p² − 8r) m − q² = 0 has a
+        // positive root.
+        let coeffs = [-(&qq * &qq), &p * &p * q(2) - &r * q(8), &p * q(8), q(8)];
+        let res = Poly::new(coeffs.to_vec());
+        let m = match res.rational_roots().into_iter().find(|m| m.is_positive()) {
+            Some(m) => rq(&m),
+            None => {
+                cubic(&coeffs[3], &coeffs[2], &coeffs[1], &coeffs[0], false)
+                    .into_iter()
+                    .filter_map(|s| approx_f64(&s).map(|v| (v, s)))
+                    .max_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(Ordering::Equal))
+                    .filter(|(v, _)| *v > 0.0)?
+                    .1
+            }
+        };
+        let s = (Sym::int(2) * &m).sqrt();
+        let base = -Sym::int(2) * rq(&p) - Sym::int(2) * &m;
+        let qs = Sym::int(2) * rq(&qq) / &s;
+        let t1 = (&base - &qs).sqrt();
+        let t2 = (&base + &qs).sqrt();
+        vec![
+            (&s - &t1) / Sym::int(2),
+            (&s + &t1) / Sym::int(2),
+            (-&s - &t2) / Sym::int(2),
+            (-&s + &t2) / Sym::int(2),
+        ]
+    };
+    let raw: Vec<Sym> = ys.into_iter().map(|y| y + &shift).collect();
+    if raw.iter().map(Sym::size).sum::<usize>() > MAX_QUARTIC_SIZE {
+        return None;
+    }
+    let roots: Vec<Sym> = raw
+        .into_iter()
+        .map(|x| {
+            let t = tidy(&x);
+            if t.size() <= x.size() { t } else { x }
+        })
+        .collect();
+    // Safeguard: every exact root matches a distinct numeric root.
+    let mut numeric: Vec<(f64, f64)> = f.numeric_roots();
+    for x in &roots {
+        let n = approx(x, work_prec()).ok()?;
+        let (re, im) = n.to_complex_f64();
+        let (i, dist) = numeric
+            .iter()
+            .enumerate()
+            .map(|(i, &(a, b))| (i, (a - re).hypot(b - im)))
+            .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Ordering::Equal))?;
+        if dist > 1e-8 * re.hypot(im).max(1.0) {
+            return None;
+        }
+        numeric.swap_remove(i);
+    }
+    record("Ferrari's method (quartic)", || {
+        (f.to_sym(&Sym::var("x")), Sym::raw_add(roots.clone()))
+    });
+    Some(roots)
+}
+
+/// Roots of an irreducible binomial `a xⁿ + b`: `ρ·e^(iθ)` with
+/// `ρ = |b/a|^(1/n)` (real roots only unless `complex`).
+fn binomial_roots(f: &Poly, complex: bool) -> Vec<Sym> {
+    let n = f.deg();
+    let c = -&f.c[0] / &f.c[n];
+    let rho = Sym::pow(rq(&c.abs()), Sym::rat(1, n as i64));
+    let positive = c.is_positive();
+    let mut out = Vec::new();
+    if !complex {
+        if positive {
+            out.push(rho.clone());
+            if n.is_multiple_of(2) {
+                out.insert(0, -&rho);
+            }
+        } else if !n.is_multiple_of(2) {
+            out.push(-&rho);
+        }
+        return out;
+    }
+    for k in 0..n as i64 {
+        // θ = 2πk/n (c > 0) or (2k + 1)π/n (c < 0)
+        let num = if positive { 2 * k } else { 2 * k + 1 };
+        let theta = Sym::rat(num, n as i64) * Sym::pi();
+        let z = theta.apply(Func::Cos) + Sym::i() * theta.apply(Func::Sin);
+        out.push(&rho * z);
+    }
+    record("roots of a binomial", || {
+        (f.to_sym(&Sym::var("x")), Sym::raw_add(out.clone()))
+    });
+    out
 }
 
 fn numeric_roots(f: &Poly, complex: bool) -> Vec<Sym> {
@@ -1172,12 +1441,33 @@ pub fn solve_inequality(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
         .enumerate()
         .map(|(i, op)| (&items[i] - &items[i + 1], *op))
         .collect();
+    sign_chart(rel, &links, x)
+}
+
+/// Real solution set of the conjunction `f_i op_i 0` (`None`: all reals).
+fn sign_chart(rel: &Sym, links: &[(Sym, CmpOp)], x: &str) -> R<Option<Vec<Sym>>> {
+    chart(rel, links, x, None)
+}
+
+/// The sign chart with critical points computed from the links, or the
+/// `given` ones (which must include every point where a link can change
+/// its truth value).
+fn chart(rel: &Sym, links: &[(Sym, CmpOp)], x: &str, given: Option<&[Sym]>) -> R<Option<Vec<Sym>>> {
     let ctx = Ctx {
         complex: false,
         param: "k".into(),
     };
     let mut crit: Vec<(f64, Sym)> = Vec::new();
-    for (f, _) in &links {
+    for c in given.unwrap_or(&[]) {
+        let Some(v) = real_value(c) else { continue };
+        if !crit
+            .iter()
+            .any(|(w, _)| (w - v).abs() <= 1e-12 * v.abs().max(1.0))
+        {
+            crit.push((v, c.clone()));
+        }
+    }
+    for (f, _) in links.iter().filter(|_| given.is_none()) {
         if !f.has_var(x) {
             continue;
         }
@@ -1324,6 +1614,136 @@ pub fn solve_inequality(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
     }
     record("sign chart", || (rel.clone(), Sym::raw_add(out.clone())));
     Ok(Some(out))
+}
+
+// ----- the domain of the original expression -------------------------------------
+
+/// The domain conditions (`f op 0` relations) that constrain `x` alone.
+fn domain_links(conds: &[Sym], x: &str) -> Vec<(Sym, CmpOp)> {
+    let mut out: Vec<(Sym, CmpOp)> = Vec::new();
+    for c in conds {
+        let Node::Rel(items, ops) = c.node() else {
+            continue;
+        };
+        if ops.len() != 1 || items.len() != 2 {
+            continue;
+        }
+        let f = &items[0] - &items[1];
+        let vars = f.free_vars();
+        if vars.len() != 1 || !vars.contains(x) {
+            continue;
+        }
+        if !out.iter().any(|(g, o)| *g == f && *o == ops[0]) {
+            out.push((f, ops[0]));
+        }
+    }
+    out
+}
+
+/// Does `x = v` satisfy every domain link? Values with free parameters
+/// (periodic families) pass.
+fn in_domain(links: &[(Sym, CmpOp)], x: &str, v: &Sym, complex: bool) -> bool {
+    links.iter().all(|(f, op)| {
+        let s = f.subs(x, v);
+        if s.has_undefined() {
+            return false;
+        }
+        if !s.is_constant() {
+            return true;
+        }
+        let Ok(n) = approx(&s, work_prec()) else {
+            return false;
+        };
+        let (re, im) = n.to_complex_f64();
+        let tol = 1e-20 * term_scale(&s).max(1.0);
+        let zero = s.is_exact_zero() || re.hypot(im) <= tol;
+        if *op == CmpOp::Ne {
+            return !zero;
+        }
+        if !complex && im.abs() > tol {
+            return false;
+        }
+        match op {
+            CmpOp::Lt => !zero && re < 0.0,
+            CmpOp::Le => zero || re < 0.0,
+            CmpOp::Gt => !zero && re > 0.0,
+            CmpOp::Ge => zero || re > 0.0,
+            _ => zero,
+        }
+    })
+}
+
+/// The real set where every condition holds (`None`: all reals), as
+/// interval relations like the inequality solver's.
+pub fn domain_set(conds: &[Sym], x: &str) -> R<Option<Vec<Sym>>> {
+    let links = domain_links(conds, x);
+    if links.is_empty() {
+        return Ok(None);
+    }
+    let rel = Sym::raw_add(conds.to_vec());
+    sign_chart(&rel, &links, x)
+}
+
+/// Do the conditions hold at the real point `t` (numerically)?
+pub fn domain_holds_at(conds: &[Sym], x: &str, t: f64) -> bool {
+    domain_links(conds, x).iter().all(|(f, op)| {
+        let v = eval_f64(f, x, t);
+        if !v.is_finite() {
+            return false;
+        }
+        match op {
+            CmpOp::Lt => v < 0.0,
+            CmpOp::Le => v <= 0.0,
+            CmpOp::Gt => v > 0.0,
+            CmpOp::Ge => v >= 0.0,
+            CmpOp::Ne => v != 0.0,
+            CmpOp::Eq => v == 0.0,
+        }
+    })
+}
+
+/// [`solve`] restricted to the domain of the original expression: `conds`
+/// are relations `f op 0` collected before canonicalization (`x/x` folds
+/// to 1 but still needs `x ≠ 0`). Solutions outside the domain are
+/// dropped, an identity becomes the domain itself, and inequalities are
+/// intersected with it. Conditions on other symbols are ignored.
+pub fn solve_in_domain(eq: &Sym, x: &str, opts: &SolveOptions, conds: &[Sym]) -> R<Solution> {
+    let links = domain_links(conds, x);
+    if links.is_empty() {
+        return solve(eq, x, opts);
+    }
+    if let Node::Rel(items, ops) = eq.node()
+        && ops.iter().any(|o| *o != CmpOp::Eq)
+    {
+        let mut all: Vec<(Sym, CmpOp)> = ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| (&items[i] - &items[i + 1], *op))
+            .collect();
+        all.extend(links.iter().cloned());
+        if let Ok(r) = sign_chart(eq, &all, x) {
+            record("restrict to the domain", || {
+                (eq.clone(), Sym::raw_add(conds.to_vec()))
+            });
+            return Ok(match r {
+                Some(v) => Solution::Intervals(v),
+                None => Solution::All,
+            });
+        }
+        return solve(eq, x, opts);
+    }
+    Ok(match solve(eq, x, opts)? {
+        Solution::Values(v) => Solution::Values(
+            v.into_iter()
+                .filter(|c| in_domain(&links, x, c, opts.complex))
+                .collect(),
+        ),
+        Solution::All => match domain_set(conds, x) {
+            Ok(Some(v)) => Solution::Intervals(v),
+            _ => Solution::All,
+        },
+        other => other,
+    })
 }
 
 fn flip(op: CmpOp) -> CmpOp {
