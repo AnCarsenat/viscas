@@ -14,6 +14,7 @@ pub mod diff;
 pub mod expr;
 pub mod integrate;
 pub mod limit;
+pub mod linalg;
 pub mod mpoly;
 pub mod poly;
 mod print;

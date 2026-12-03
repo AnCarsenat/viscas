@@ -860,6 +860,33 @@ fn isolate(lhs: &Sym, rhs: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Vec<Sym>> 
 /// All roots of a polynomial in `x` with multiplicity (exact where
 /// possible). Complex roots are included when `complex`.
 pub fn roots(e: &Sym, x: &str, complex: bool) -> R<Vec<Sym>> {
+    let (num, _) = numer_denom(e);
+    // Factored input ((x − a)²(x + 1)): roots of each factor with the
+    // factor's multiplicity.
+    if let Node::Mul(fs) = num.node()
+        && fs.iter().filter(|f| f.has_var(x)).count() >= 2
+    {
+        let mut out = Vec::new();
+        for f in fs {
+            if !f.has_var(x) {
+                continue;
+            }
+            let (b, k) = f.base_exp();
+            let m = k.as_i64().filter(|&m| m > 0).unwrap_or(1);
+            let base = if k.as_i64().is_some_and(|m| m > 0) {
+                b
+            } else {
+                f.clone()
+            };
+            for r in roots(&base, x, complex)? {
+                for _ in 0..m {
+                    out.push(r.clone());
+                }
+            }
+        }
+        sort_roots(&mut out);
+        return Ok(out);
+    }
     let (n, _) = numer_denom(&cancel(e));
     let n = expand(&n);
     let Some(p) = Poly::from_sym(&n, x) else {
@@ -868,7 +895,33 @@ pub fn roots(e: &Sym, x: &str, complex: bool) -> R<Vec<Sym>> {
                 complex,
                 param: "k".into(),
             };
-            return poly_candidates(&n, &c, x, &ctx);
+            let cands = poly_candidates(&n, &c, x, &ctx)?;
+            // Multiplicities: the number of derivatives vanishing at r.
+            let deg = c.len() - 1;
+            let mut out: Vec<Sym> = Vec::new();
+            for r in cands {
+                let r = tidy(&r);
+                if out.iter().any(|o| same_value(o, &r)) {
+                    continue;
+                }
+                let mut m = 1;
+                let mut d = n.clone();
+                while m < deg {
+                    let Ok(dd) = diff(&d, x) else { break };
+                    d = dd;
+                    let at = simplify(&d.subs(x, &r));
+                    if at.is_exact_zero() || cancel(&at).is_exact_zero() {
+                        m += 1;
+                    } else {
+                        break;
+                    }
+                }
+                for _ in 0..m {
+                    out.push(r.clone());
+                }
+            }
+            sort_roots(&mut out);
+            return Ok(out);
         }
         return fail(format!("not a polynomial in `{x}`"));
     };
@@ -882,13 +935,17 @@ pub fn roots(e: &Sym, x: &str, complex: bool) -> R<Vec<Sym>> {
             out.push(r.clone());
         }
     }
+    sort_roots(&mut out);
+    Ok(out)
+}
+
+fn sort_roots(out: &mut [Sym]) {
     out.sort_by(|a, b| match (real_value(a), real_value(b)) {
         (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(Ordering::Equal),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
+        (None, None) => a.to_string().cmp(&b.to_string()),
     });
-    Ok(out)
 }
 
 /// Starting information for [`nsolve`].
@@ -1367,7 +1424,7 @@ fn linear_coeffs(f: &Sym, vars: &[String]) -> Option<(Vec<Sym>, Sym)> {
     Some((a.into_iter().map(Sym::add).collect(), Sym::add(b)))
 }
 
-fn is_nonzero(s: &Sym) -> bool {
+pub(crate) fn is_nonzero(s: &Sym) -> bool {
     if s.is_exact_zero() {
         return false;
     }
