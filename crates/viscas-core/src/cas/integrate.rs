@@ -20,19 +20,38 @@ use super::diff::diff;
 use super::expr::{Const, Func, Node, Sym};
 use super::poly::{Poly, sym_coeffs};
 use super::simplify::simplify;
-use super::steps::record;
+use super::steps::{Term, attempt, capture, extend, quiet, record, record_note};
 
 const MAX_DEPTH: u32 = 8;
 
 /// `∫ e dx`, or `None` when no antiderivative was found.
 pub fn integrate(e: &Sym, x: &str) -> Option<Sym> {
+    super::steps::op(|| integrate_op(e, x))
+}
+
+fn integrate_op(e: &Sym, x: &str) -> Option<Sym> {
     BUDGET.with(|b| b.set(0));
-    let r = int_rec(e, x, 0)?;
-    let r = tidy(&r);
-    if !derivative_matches(&r, e, x) {
+    let (r, steps) = capture(|| {
+        let r = int_rec(e, x, 0)?;
+        Some(tidy(&r))
+    });
+    let r = r?;
+    if !quiet(|| derivative_matches(&r, e, x)) {
         return None;
     }
-    record("antiderivative", || (e.clone(), r.clone()));
+    if steps.is_empty() {
+        record("antiderivative", || (Term::integral(e, x), r.clone()));
+    } else {
+        // Pre-order steps end on a piece of the result: assemble it.
+        let first = steps[0].after.clone();
+        let ends_at_result = steps
+            .last()
+            .is_some_and(|s| s.after.to_text() == r.to_string());
+        extend(steps);
+        if !ends_at_result {
+            record("combine the results", || (first, r.clone()));
+        }
+    }
     Some(r)
 }
 
@@ -96,8 +115,13 @@ fn tidy(r: &Sym) -> Sym {
     if r.size() > 400 {
         return r.clone();
     }
-    let s = simplify(r);
-    if s.size() <= r.size() { s } else { r.clone() }
+    let s = quiet(|| simplify(r));
+    if s.size() <= r.size() {
+        record("simplify", || (r.clone(), s.clone()));
+        s
+    } else {
+        r.clone()
+    }
 }
 
 /// `(a, b)` with `u = a·x + b`, a ≠ 0 free of x.
@@ -117,6 +141,10 @@ thread_local! {
 const MAX_CALLS: u32 = 3000;
 
 fn int_rec(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
+    attempt(|| int_rec_inner(e, x, depth))
+}
+
+fn int_rec_inner(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -135,57 +163,79 @@ fn int_rec(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
     }
     match e.node() {
         Node::Add(ts) => {
+            record_note("linearity", || {
+                (
+                    Term::integral(e, x),
+                    integral_sum(ts, x),
+                    "∫ (f + g) = ∫ f + ∫ g".to_string(),
+                )
+            });
             let mut out = Vec::with_capacity(ts.len());
             for t in ts {
                 out.push(int_rec(t, x, depth + 1)?);
             }
-            let r = Sym::add(out);
-            record("linearity", || (e.clone(), r.clone()));
-            return Some(r);
+            return Some(Sym::add(out));
         }
         Node::Mul(fs) => {
             let (k, v): (Vec<Sym>, Vec<Sym>) = fs.iter().cloned().partition(|f| !f.has_var(x));
             if !k.is_empty() {
                 let inner = Sym::mul(v);
-                let r = Sym::mul(k) * int_rec(&inner, x, depth + 1)?;
+                let k = Sym::mul(k);
+                if inner.size() > 1 || k.as_i64() == Some(-1) {
+                    record("constant factor", || {
+                        let pulled = if k.as_i64() == Some(-1) {
+                            Term::Combo(vec![(true, Term::integral(&inner, x))])
+                        } else {
+                            Term::Scaled(k.clone(), Box::new(Term::integral(&inner, x)))
+                        };
+                        (Term::integral(e, x), pulled)
+                    });
+                }
+                let r = k * int_rec(&inner, x, depth + 1)?;
                 return Some(r);
             }
         }
         _ => {}
     }
     if let Some(r) = table(e, x) {
-        record("table of integrals", || (e.clone(), r.clone()));
+        record("table of integrals", || (Term::integral(e, x), r.clone()));
         return Some(r);
     }
     if let Some(r) = exp_trig(e, x) {
-        record("cyclic integration by parts", || (e.clone(), r.clone()));
+        record("cyclic integration by parts", || {
+            (Term::integral(e, x), r.clone())
+        });
         return Some(r);
     }
     if let Some(r) = sqrt_quadratic(e, x) {
-        record("trigonometric substitution", || (e.clone(), r.clone()));
+        record("trigonometric substitution", || {
+            (Term::integral(e, x), r.clone())
+        });
         return Some(r);
     }
-    if let Some(r) = linear_over_sqrt_quadratic(e, x) {
+    if let Some(r) = attempt(|| linear_over_sqrt_quadratic(e, x)) {
         return Some(r);
     }
-    if let Some(r) = rational(e, x) {
+    if let Some(r) = attempt(|| rational(e, x)) {
         return Some(r);
     }
     if let Some(r) = substitution(e, x, depth) {
         return Some(r);
     }
-    if let Some(r) = by_parts(e, x, depth) {
+    if let Some(r) = attempt(|| by_parts(e, x, depth)) {
         return Some(r);
     }
     // Expanding products of sums can expose simpler terms.
-    let ex = expand(e);
+    let ex = quiet(|| expand(e));
     if ex != *e && matches!(ex.node(), Node::Add(_)) {
-        return int_rec(&ex, x, depth + 1);
+        return attempt(|| {
+            record("expand the integrand", || {
+                (Term::integral(e, x), Term::integral(&ex, x))
+            });
+            int_rec(&ex, x, depth + 1)
+        });
     }
-    if let Some(r) = trig_powers(e, x, depth) {
-        return Some(r);
-    }
-    None
+    attempt(|| trig_powers(e, x, depth))
 }
 
 /// Elementary antiderivatives, with linear inner arguments.
@@ -274,8 +324,10 @@ fn rational(e: &Sym, x: &str) -> Option<Sym> {
     if pd.deg() == 0 {
         return None;
     }
-    let pf = partfrac(e, x)?;
-    record("partial fractions", || (e.clone(), pf.clone()));
+    let pf = quiet(|| partfrac(e, x))?;
+    record("partial fractions", || {
+        (Term::integral(e, x), integral_sum(&pf.terms(), x))
+    });
     let _ = pn;
     let xv = Sym::var(x);
     let mut out = Vec::new();
@@ -292,7 +344,15 @@ fn rational(e: &Sym, x: &str) -> Option<Sym> {
         }
         out.push(partial_term(&t, x)?);
     }
-    Some(Sym::add(out))
+    let r = Sym::add(out);
+    record_note("integrate term by term", || {
+        (
+            integral_sum(&pf.terms(), x),
+            r.clone(),
+            "∫ A/(x − a) dx = A·ln|x − a|; quadratic factors give arctangents".to_string(),
+        )
+    });
+    Some(r)
 }
 
 /// `∫ A/(x − r)^k` and `∫ (Bx + C)/(x² + px + q)`.
@@ -388,7 +448,7 @@ fn partial_term(t: &Sym, x: &str) -> Option<Sym> {
                 out.push(Sym::ratio(rest) * ik);
             }
             record("reduction for powers of a quadratic (Hermite)", || {
-                (t.clone(), Sym::add(out.clone()))
+                (Term::integral(t, x), Sym::add(out.clone()))
             });
             Some(Sym::add(out))
         }
@@ -447,7 +507,7 @@ fn linear_over_sqrt_quadratic(e: &Sym, x: &str) -> Option<Sym> {
     }
     let r = Sym::add(out);
     record("linear over the root of a quadratic", || {
-        (e.clone(), r.clone())
+        (Term::integral(e, x), r.clone())
     });
     Some(r)
 }
@@ -473,7 +533,9 @@ fn inverse_sqrt_quadratic(e: &Sym, x: &str) -> Option<Sym> {
         (true, false) => t.apply(Func::Acosh) / sa,
         _ => return None,
     };
-    record("inverse trigonometric form", || (e.clone(), r.clone()));
+    record("inverse trigonometric form", || {
+        (Term::integral(e, x), r.clone())
+    });
     Some(r)
 }
 
@@ -650,15 +712,17 @@ fn substitution(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
         if linear(&u, x).is_some() {
             continue;
         }
-        let Ok(du) = diff(&u, x) else { continue };
+        let Ok(du) = quiet(|| diff(&u, x)) else {
+            continue;
+        };
         if du.is_exact_zero() {
             continue;
         }
-        let q = cancel(&(e / &du));
+        let q = quiet(|| cancel(&(e / &du)));
         let h = q.replace(&u, &t);
         let h = if h.has_var(x) {
             // u = x^n: x^n appears as powers; try expressing x via u.
-            let h2 = simplify(&q).replace(&u, &t);
+            let h2 = quiet(|| simplify(&q)).replace(&u, &t);
             if h2.has_var(x) {
                 continue;
             }
@@ -666,15 +730,42 @@ fn substitution(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
         } else {
             h
         };
-        if let Some(hint) = int_rec(&h, "_u", depth + 1) {
-            let r = hint.subs("_u", &u);
-            record("substitution", || {
-                (e.clone(), Sym::eq(Sym::var("u"), u.clone()))
+        let found = attempt(|| {
+            record_note("substitution", || {
+                (
+                    Term::integral(e, x),
+                    Term::integral(&h, "_u"),
+                    format!("u = {u}, du = {du} d{x}"),
+                )
             });
-            return Some(r);
+            let hint = int_rec(&h, "_u", depth + 1)?;
+            let r = hint.subs("_u", &u);
+            record_note("back-substitute", || {
+                (hint.clone(), r.clone(), format!("u = {u}"))
+            });
+            Some(r)
+        });
+        if found.is_some() {
+            return found;
         }
     }
     None
+}
+
+/// `∫ t1 dx ± ∫ t2 dx …` in display order, subtracting negative terms.
+fn integral_sum(ts: &[Sym], x: &str) -> Term {
+    Term::Combo(
+        super::print::display_terms(ts)
+            .iter()
+            .map(|t| {
+                if t.is_negative_term() {
+                    (true, Term::integral(&-t, x))
+                } else {
+                    (false, Term::integral(t, x))
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Polynomial factor and the rest of a product.
@@ -712,24 +803,43 @@ fn by_parts(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
     if exp_like {
         // ∫ p g = p G − ∫ p' G
         let gi = table(&g, x)?;
-        let dp = diff(&p, x).ok()?;
+        let dp = quiet(|| diff(&p, x)).ok()?;
+        let next = quiet(|| expand(&(&dp * &gi)));
+        record_note("integration by parts", || {
+            (
+                Term::integral(e, x),
+                Term::Combo(vec![
+                    (false, Term::Expr(&p * &gi)),
+                    (true, Term::integral(&next, x)),
+                ]),
+                format!("u = {p}, dv = {g} d{x}: ∫ u dv = u·v − ∫ v du"),
+            )
+        });
         let rest = if dp.is_exact_zero() {
             Sym::zero()
         } else {
-            int_rec(&expand(&(dp * &gi)), x, depth + 1)?
+            int_rec(&next, x, depth + 1)?
         };
         let r = &p * &gi - rest;
-        record("integration by parts", || (e.clone(), r.clone()));
         return Some(r);
     }
     if log_like {
         // ∫ p g = P g − ∫ P g'
-        let pi = int_rec(&p, x, depth + 1)?;
-        let dg = diff(&g, x).ok()?;
-        let inner = cancel(&(&pi * dg));
+        let pi = quiet(|| int_rec(&p, x, depth + 1))?;
+        let dg = quiet(|| diff(&g, x)).ok()?;
+        let inner = quiet(|| cancel(&(&pi * dg)));
+        record_note("integration by parts", || {
+            (
+                Term::integral(e, x),
+                Term::Combo(vec![
+                    (false, Term::Expr(&pi * &g)),
+                    (true, Term::integral(&inner, x)),
+                ]),
+                format!("u = {g}, dv = {p} d{x}: ∫ u dv = u·v − ∫ v du"),
+            )
+        });
         let rest = int_rec(&inner, x, depth + 1)?;
         let r = &pi * &g - rest;
-        record("integration by parts", || (e.clone(), r.clone()));
         return Some(r);
     }
     None
@@ -771,8 +881,10 @@ fn trig_powers(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
         // sin(a)·cos(b) products → sums.
         return product_to_sum(e, x, depth);
     }
-    let ex = expand(&r);
-    record("power reduction", || (e.clone(), ex.clone()));
+    let ex = quiet(|| expand(&r));
+    record("power reduction", || {
+        (Term::integral(e, x), Term::integral(&ex, x))
+    });
     int_rec(&ex, x, depth + 1)
 }
 
@@ -798,10 +910,12 @@ fn product_to_sum(e: &Sym, x: &str, depth: u32) -> Option<Sym> {
         (Func::Cos, Func::Cos) => half * ((&a - &b).apply(Func::Cos) + (&a + &b).apply(Func::Cos)),
         _ => return None,
     };
-    let ex = expand(&r);
+    let ex = quiet(|| expand(&r));
     if ex == *e {
         return None;
     }
-    record("product to sum", || (e.clone(), ex.clone()));
+    record("product to sum", || {
+        (Term::integral(e, x), Term::integral(&ex, x))
+    });
     int_rec(&ex, x, depth + 1)
 }

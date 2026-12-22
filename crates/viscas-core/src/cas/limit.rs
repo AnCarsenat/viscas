@@ -3,8 +3,8 @@
 //! extended-real arithmetic (`e^x → ∞`, `atan x → π/2`), and
 //! L'Hôpital's rule for `0/0`, `∞/∞` and `0·∞`.
 //!
-//! Infinity is the symbol `∞` (a variable named `∞`): `limit(1/x^2, x,
-//! 0) = ∞`, `limit(-x, x, ∞) = -∞`.
+//! Infinity is the symbol `∞` (a variable named `∞`): `limit_impl(1/x^2, x,
+//! 0) = ∞`, `limit_impl(-x, x, ∞) = -∞`.
 
 use std::cmp::Ordering;
 
@@ -14,7 +14,7 @@ use super::diff::diff;
 use super::expr::{Const, Func, Node, Sym};
 use super::series::{series_at, series_at_infinity};
 use super::simplify::simplify;
-use super::steps::record;
+use super::steps::{Term, capture, enabled, extend, quiet, record, record_note};
 
 /// Where the limit is taken.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,14 +85,56 @@ fn fail<T>(m: impl Into<String>) -> R<T> {
 
 /// `lim_{x → point} e` (from `dir` for a finite point).
 pub fn limit(e: &Sym, x: &str, point: &Point, dir: Dir) -> R<Lim> {
+    super::steps::op(|| limit_impl(e, x, point, dir))
+}
+
+fn limit_impl(e: &Sym, x: &str, point: &Point, dir: Dir) -> R<Lim> {
     BUDGET.with(|b| b.set(0));
-    let r = lim_rec(e, x, point, dir, 0)?;
-    let r = match r {
-        Lim::Fin(s) => Lim::Fin(simplify(&s)),
+    let (r, steps) = capture(|| lim_rec(e, x, point, dir, 0));
+    let r = match r? {
+        Lim::Fin(s) => Lim::Fin(quiet(|| simplify(&s))),
         other => other,
     };
-    record("limit", || (e.clone(), r.to_sym()));
+    if !enabled() {
+        return Ok(r);
+    }
+    // A textbook derivation: when the quotient is an indeterminate form
+    // that L'Hôpital's rule also settles (to the same value), show that
+    // rather than the series expansion the solver used.
+    let mut steps = steps;
+    if steps.iter().any(|s| s.rule == "series expansion") {
+        BUDGET.with(|b| b.set(0));
+        let (alt, alt_steps) = capture(|| lhopital(e, x, point, dir, 0));
+        if let Ok(Some(l)) = alt {
+            let l = match l {
+                Lim::Fin(s) => Lim::Fin(quiet(|| simplify(&s))),
+                other => other,
+            };
+            if l.to_sym().to_string() == r.to_sym().to_string() && !alt_steps.is_empty() {
+                steps = alt_steps;
+            }
+        }
+    }
+    if steps.is_empty() {
+        record("limit", || (limit_term(e, x, point, dir), r.to_sym()));
+    } else {
+        extend(steps);
+    }
     Ok(r)
+}
+
+/// `lim_{x → point} e` as a step term.
+fn limit_term(e: &Sym, x: &str, point: &Point, dir: Dir) -> Term {
+    Term::Limit {
+        f: e.clone(),
+        var: x.to_string(),
+        to: match point {
+            Point::Finite(a) => a.clone(),
+            Point::PosInf => infinity(),
+            Point::NegInf => -infinity(),
+        },
+        dir,
+    }
 }
 
 fn has_discontinuous(e: &Sym) -> bool {
@@ -139,7 +181,13 @@ fn lim_rec(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Lim> {
     {
         let s = e.subs(x, a);
         if !s.has_undefined() && s.is_constant() && super::approx::approx_f64(&s).is_some() {
-            record("direct substitution", || (e.clone(), s.clone()));
+            record_note("direct substitution", || {
+                (
+                    limit_term(e, x, point, dir),
+                    s.clone(),
+                    format!("continuous at {x} = {a}"),
+                )
+            });
             return Ok(Lim::Fin(s));
         }
     }
@@ -167,8 +215,22 @@ fn by_series(e: &Sym, x: &str, point: &Point, dir: Dir) -> R<Option<Lim>> {
     let Some((c, k)) = s.lead() else {
         return Ok(Some(Lim::Fin(Sym::zero())));
     };
-    record("series expansion", || {
-        (e.clone(), c.clone() * Sym::var("t").powi(k))
+    record_note("series expansion", || {
+        let (lead, note) = match point {
+            Point::Finite(a) => (
+                &c * (Sym::var(x) - a).powi(k),
+                "keep the leading term of the series".to_string(),
+            ),
+            _ => (
+                &c * Sym::var(x).powi(-k),
+                format!("leading term at infinity (t = 1/{x})"),
+            ),
+        };
+        (
+            limit_term(e, x, point, dir),
+            limit_term(&lead, x, point, dir),
+            note,
+        )
     });
     if k > 0 {
         return Ok(Some(Lim::Fin(Sym::zero())));
@@ -295,7 +357,9 @@ fn parts(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<Lim>
                     Ok(l) => l,
                     // Squeeze: bounded × (→ 0) → 0.
                     Err(_) if to_zero => {
-                        record("squeeze theorem", || (e.clone(), Sym::zero()));
+                        record("squeeze theorem", || {
+                            (limit_term(e, x, point, dir), Sym::zero())
+                        });
                         return Ok(Some(Lim::Fin(Sym::zero())));
                     }
                     Err(err) if is_definite_failure(&err) => return Err(err),
@@ -492,10 +556,12 @@ fn lhopital(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<L
         }
     }
     for (n, d) in forms {
-        let (Ok(ln), Ok(ld)) = (
-            lim_rec(&n, x, point, dir, depth + 1),
-            lim_rec(&d, x, point, dir, depth + 1),
-        ) else {
+        let (Ok(ln), Ok(ld)) = quiet(|| {
+            (
+                lim_rec(&n, x, point, dir, depth + 1),
+                lim_rec(&d, x, point, dir, depth + 1),
+            )
+        }) else {
             continue;
         };
         let (n0, ninf) = is_zero_or_inf(&ln);
@@ -507,7 +573,16 @@ fn lhopital(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<L
             continue;
         };
         let q = super::algebra::cancel(&(&dn / &dd));
-        record("L'Hôpital's rule", || (n.clone() / d.clone(), q.clone()));
+        record_note("L'Hôpital's rule", || {
+            (
+                limit_term(&(n.clone() / d.clone()), x, point, dir),
+                limit_term(&q, x, point, dir),
+                format!(
+                    "{} form: lim f/g = lim f′/g′ with f′ = {dn}, g′ = {dd}",
+                    if n0 { "0/0" } else { "∞/∞" }
+                ),
+            )
+        });
         match lim_rec(&q, x, point, dir, depth + 1) {
             Ok(l) => return Ok(Some(l)),
             Err(e) if is_definite_failure(&e) => return Err(e),

@@ -874,14 +874,16 @@ pub(super) fn b_integrate(
             let (a, b) = (arg_sym(a, span)?, arg_sym(b, span)?);
             let constant_bounds = a.is_constant() || as_infinity(&a).is_some();
             let constant_bounds = constant_bounds && (b.is_constant() || as_infinity(&b).is_some());
-            if constant_bounds && let Some(c) = cas::integrate::interior_singularity(&f, &x, &a, &b)
+            if constant_bounds
+                && let Some(c) =
+                    cas::steps::quiet(|| cas::integrate::interior_singularity(&f, &x, &a, &b))
             {
                 return Err(EvalError::other(
                     format!("the integral diverges (singularity at {x} = {c})"),
                     span,
                 ));
             }
-            let numeric = numeric_integral(&f, &x, &a, &b);
+            let numeric = cas::steps::quiet(|| numeric_integral(&f, &x, &a, &b));
             if constant_bounds && numeric.is_none() {
                 return Err(EvalError::other(
                     "the integral diverges or could not be evaluated numerically",
@@ -901,7 +903,21 @@ pub(super) fn b_integrate(
                         None => Some(anti.subs(&x, s)).filter(|v| !v.has_undefined()),
                     }
                 };
-                if let (Some(fa), Some(fb)) = (at(&a), at(&b)) {
+                if let (Some(fa), Some(fb)) = cas::steps::quiet(|| (at(&a), at(&b))) {
+                    cas::steps::record_note("fundamental theorem of calculus", || {
+                        (
+                            cas::Term::Integral {
+                                f: f.clone(),
+                                var: x.clone(),
+                                bounds: Some((a.clone(), b.clone())),
+                            },
+                            cas::Term::Combo(vec![
+                                (false, cas::Term::Expr(fb.clone())),
+                                (true, cas::Term::Expr(fa.clone())),
+                            ]),
+                            format!("F(b) − F(a) with F({x}) = {anti}"),
+                        )
+                    });
                     let r = cas::simplify(&(fb - fa));
                     // Constant bounds: the exact value must agree with the
                     // numeric one; symbolic bounds cannot be checked.

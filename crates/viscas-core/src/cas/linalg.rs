@@ -20,7 +20,7 @@ use super::approx::{approx, approx_f64};
 use super::expr::{Func, Node, Sym, work_prec};
 use super::simplify::simplify;
 use super::solve::roots;
-use super::steps::record;
+use super::steps::{Term, enabled, record, record_note};
 use crate::number::Number;
 use crate::syntax::CmpOp;
 
@@ -151,6 +151,10 @@ fn assume(assumptions: &mut Vec<Sym>, pivot: &Sym) {
 
 /// Reduced row echelon form, pivot columns and assumptions.
 pub fn rref_full(m: &Mat) -> R<Reduced> {
+    super::steps::op(|| rref_full_impl(m))
+}
+
+fn rref_full_impl(m: &Mat) -> R<Reduced> {
     check_size(m)?;
     let mut a: Mat = m.iter().map(|r| r.iter().map(tidy).collect()).collect();
     let rows = a.len();
@@ -177,14 +181,30 @@ pub fn rref_full(m: &Mat) -> R<Reduced> {
             }
         }
         let Some(p) = p else { continue };
+        let show = enabled();
+        let before = if show { a.clone() } else { Vec::new() };
+        let mut ops: Vec<String> = Vec::new();
+        if p != r {
+            ops.push(format!("R{} ↔ R{}", r + 1, p + 1));
+        }
         a.swap(r, p);
         let pv = a[r][c].clone();
         assume(&mut assumptions, &pv);
+        if !pv.is_one() && show {
+            ops.push(format!("R{0} ← R{0}/{1}", r + 1, row_factor(&pv)));
+        }
         a[r] = a[r].iter().map(|v| tidy(&(v / &pv))).collect();
         a[r][c] = Sym::one();
         for i in 0..rows {
             if i != r && !a[i][c].is_exact_zero() {
                 let f = a[i][c].clone();
+                if show {
+                    ops.push(if f.is_negative_term() {
+                        format!("R{0} ← R{0} + {1}·R{2}", i + 1, row_factor(&-&f), r + 1)
+                    } else {
+                        format!("R{0} ← R{0} − {1}·R{2}", i + 1, row_factor(&f), r + 1)
+                    });
+                }
                 let pr = a[r].clone();
                 a[i] = a[i]
                     .iter()
@@ -193,6 +213,12 @@ pub fn rref_full(m: &Mat) -> R<Reduced> {
                     .collect();
                 a[i][c] = Sym::zero();
             }
+        }
+        if show {
+            let after = a.clone();
+            record_note(&format!("eliminate in column {}", c + 1), || {
+                (before, after, ops.join(", "))
+            });
         }
         pivots.push(c);
         r += 1;
@@ -204,12 +230,6 @@ pub fn rref_full(m: &Mat) -> R<Reduced> {
             }
         }
     }
-    record("row reduction", || {
-        (
-            Sym::raw_add(m.iter().map(|r| Sym::raw_add(r.clone())).collect()),
-            Sym::raw_add(a.iter().map(|r| Sym::raw_add(r.clone())).collect()),
-        )
-    });
     Ok(Reduced {
         rref: a,
         pivots,
@@ -219,16 +239,27 @@ pub fn rref_full(m: &Mat) -> R<Reduced> {
 
 /// Reduced row echelon form and the pivot columns.
 pub fn rref(m: &Mat) -> R<(Mat, Vec<usize>)> {
-    let r = rref_full(m)?;
+    let r = rref_full_impl(m)?;
     Ok((r.rref, r.pivots))
 }
 
 pub fn rank(m: &Mat) -> R<usize> {
-    Ok(rref_full(m)?.pivots.len())
+    Ok(rref_full_impl(m)?.pivots.len())
+}
+
+/// `3`, `(a + 1)`: a row-operation factor.
+fn row_factor(f: &Sym) -> String {
+    let t = f.to_string();
+    if t.contains(' ') { format!("({t})") } else { t }
 }
 
 /// Determinant by elimination (product of pivots), not expanded.
 fn det_raw(m: &Mat) -> R<Sym> {
+    Ok(det_parts(m)?.0)
+}
+
+/// [`det_raw`] with the diagonal of the triangular form and the sign.
+fn det_parts(m: &Mat) -> R<(Sym, Vec<Sym>, i64)> {
     check_size(m)?;
     let n = m.len();
     let mut a: Mat = m.iter().map(|r| r.iter().map(tidy).collect()).collect();
@@ -247,7 +278,7 @@ fn det_raw(m: &Mat) -> R<Sym> {
             }
         }
         let Some(p) = p else {
-            return Ok(Sym::zero());
+            return Ok((Sym::zero(), vec![Sym::zero()], 1));
         };
         if p != c {
             a.swap(p, c);
@@ -266,11 +297,30 @@ fn det_raw(m: &Mat) -> R<Sym> {
             }
         }
     }
+    if enabled() && n > 1 {
+        let tri = a.clone();
+        record_note("triangular form", || {
+            (
+                m.clone(),
+                tri,
+                format!(
+                    "row operations; {} row swap(s): det = {}product of the diagonal",
+                    usize::from(sign < 0),
+                    if sign < 0 { "−" } else { "" }
+                ),
+            )
+        });
+    }
+    let diag = factors.clone();
     factors.push(Sym::int(sign));
-    Ok(Sym::mul(factors))
+    Ok((Sym::mul(factors), diag, sign))
 }
 
 pub fn det(m: &Mat) -> R<Sym> {
+    super::steps::op(|| det_impl(m))
+}
+
+fn det_impl(m: &Mat) -> R<Sym> {
     let n = m.len();
     if m.iter().any(|r| r.len() != n) {
         return Err("the matrix must be square".into());
@@ -278,18 +328,28 @@ pub fn det(m: &Mat) -> R<Sym> {
     if n == 0 {
         return Ok(Sym::one());
     }
-    let raw = det_raw(m)?;
+    let (raw, diag, sign) = det_parts(m)?;
     let d = tidy(&expand(&raw));
     let d = if zero_status(&d) == Some(true) {
         Sym::zero()
     } else {
         d
     };
-    record("determinant (Gaussian elimination)", || {
-        (
-            Sym::raw_add(m.iter().map(|r| Sym::raw_add(r.clone())).collect()),
-            d.clone(),
-        )
+    record("product of the diagonal", || {
+        let text = diag
+            .iter()
+            .map(|f| {
+                let t = f.to_string();
+                if t.contains(' ') || t.starts_with('-') {
+                    format!("({t})")
+                } else {
+                    t
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("·");
+        let text = if sign < 0 { format!("-{text}") } else { text };
+        (Term::Text(text), d.clone())
     });
     Ok(d)
 }
@@ -305,6 +365,10 @@ pub fn trace(m: &Mat) -> Option<Sym> {
 
 /// Inverse, `Ok(None)` if singular.
 pub fn inverse(m: &Mat) -> R<Option<Mat>> {
+    super::steps::op(|| inverse_impl(m))
+}
+
+fn inverse_impl(m: &Mat) -> R<Option<Mat>> {
     let n = m.len();
     if m.iter().any(|r| r.len() != n) {
         return Err("the matrix must be square".into());
@@ -315,13 +379,25 @@ pub fn inverse(m: &Mat) -> R<Option<Mat>> {
         .zip(&id)
         .map(|(r, i)| r.iter().chain(i.iter()).cloned().collect())
         .collect();
-    let red = rref_full(&aug)?;
+    record_note("augment with the identity", || {
+        (m.clone(), aug.clone(), "[A | I]".to_string())
+    });
+    let red = rref_full_impl(&aug)?;
     if red.pivots.len() < n || red.pivots.iter().any(|&c| c >= n) {
+        record_note("singular matrix", || {
+            (
+                red.rref.clone(),
+                Term::Text("no inverse".into()),
+                "fewer than n pivots".to_string(),
+            )
+        });
         return Ok(None);
     }
-    Ok(Some(
-        red.rref.into_iter().map(|r| r[n..].to_vec()).collect(),
-    ))
+    let inv: Mat = red.rref.iter().map(|r| r[n..].to_vec()).collect();
+    record_note("read off the inverse", || {
+        (red.rref.clone(), inv.clone(), "[I | A⁻¹]".to_string())
+    });
+    Ok(Some(inv))
 }
 
 // ----- side conditions -----------------------------------------------------------
@@ -374,7 +450,7 @@ pub fn conditions(m: &Mat, pivots: &[Sym], full_rank: bool) -> R<Conditions> {
             singular: Vec::new(),
         });
     }
-    let d = det(m)?;
+    let d = det_impl(m)?;
     let assume_list = if full_rank {
         nonzero_factors(&d)
     } else {
@@ -413,7 +489,11 @@ pub fn conditions(m: &Mat, pivots: &[Sym], full_rank: bool) -> R<Conditions> {
 /// Inverse with its side conditions (`det ≠ 0` factors), `Ok(None)` if
 /// singular.
 pub fn inverse_full(m: &Mat) -> R<Option<(Mat, Conditions)>> {
-    let Some(inv) = inverse(m)? else {
+    super::steps::op(|| inverse_full_impl(m))
+}
+
+fn inverse_full_impl(m: &Mat) -> R<Option<(Mat, Conditions)>> {
+    let Some(inv) = inverse_impl(m)? else {
         return Ok(None);
     };
     let conds = conditions(m, &[], true)?;
@@ -422,7 +502,7 @@ pub fn inverse_full(m: &Mat) -> R<Option<(Mat, Conditions)>> {
 
 /// Reduced row echelon form, pivot columns and side conditions.
 pub fn rref_conditions(m: &Mat) -> R<(Mat, Vec<usize>, Conditions)> {
-    let red = rref_full(m)?;
+    let red = rref_full_impl(m)?;
     let n = m.len();
     let full = m.iter().all(|r| r.len() == n) && red.pivots.len() == n;
     let conds = conditions(m, &red.assumptions, full)?;
@@ -431,7 +511,11 @@ pub fn rref_conditions(m: &Mat) -> R<(Mat, Vec<usize>, Conditions)> {
 
 /// Basis of the nullspace with its side conditions.
 pub fn nullspace_full(m: &Mat) -> R<(Vec<Vec<Sym>>, Conditions)> {
-    let red = rref_full(m)?;
+    super::steps::op(|| nullspace_full_impl(m))
+}
+
+fn nullspace_full_impl(m: &Mat) -> R<(Vec<Vec<Sym>>, Conditions)> {
+    let red = rref_full_impl(m)?;
     let n = m.len();
     let full = m.iter().all(|r| r.len() == n) && red.pivots.len() == n;
     let conds = conditions(m, &red.assumptions, full)?;
@@ -440,7 +524,7 @@ pub fn nullspace_full(m: &Mat) -> R<(Vec<Vec<Sym>>, Conditions)> {
 
 /// Basis of the nullspace (vectors as lists).
 pub fn nullspace(m: &Mat) -> R<Vec<Vec<Sym>>> {
-    Ok(nullspace_of(m, &rref_full(m)?))
+    Ok(nullspace_of(m, &rref_full_impl(m)?))
 }
 
 fn nullspace_of(m: &Mat, red: &Reduced) -> Vec<Vec<Sym>> {
@@ -470,6 +554,10 @@ pub struct LinSolution {
 
 /// `Ok(None)` when inconsistent.
 pub fn linsolve(a: &Mat, b: &[Sym]) -> R<Option<LinSolution>> {
+    super::steps::op(|| linsolve_impl(a, b))
+}
+
+fn linsolve_impl(a: &Mat, b: &[Sym]) -> R<Option<LinSolution>> {
     if a.len() != b.len() {
         return Err("A and b have different numbers of rows".into());
     }
@@ -484,7 +572,7 @@ pub fn linsolve(a: &Mat, b: &[Sym]) -> R<Option<LinSolution>> {
                 .collect()
         })
         .collect();
-    let red = rref_full(&aug)?;
+    let red = rref_full_impl(&aug)?;
     if red.pivots.contains(&cols) {
         return Ok(None);
     }
@@ -529,8 +617,12 @@ fn shifted(m: &Mat, l: &Sym) -> Mat {
         .collect()
 }
 
-/// `det(A − λI)` (expanded) as a polynomial in `var`.
+/// `det_impl(A − λI)` (expanded) as a polynomial in `var`.
 pub fn charpoly(m: &Mat, var: &str) -> R<Sym> {
+    super::steps::op(|| charpoly_impl(m, var))
+}
+
+fn charpoly_impl(m: &Mat, var: &str) -> R<Sym> {
     if m.iter().any(|r| r.len() != m.len()) {
         return Err("the matrix must be square".into());
     }
@@ -544,6 +636,10 @@ pub fn charpoly(m: &Mat, var: &str) -> R<Sym> {
 /// Eigenvalues with multiplicity. In real mode, complex eigenvalues are
 /// an error (they would otherwise silently disappear).
 pub fn eigenvalues(m: &Mat, complex: bool) -> R<Vec<Sym>> {
+    super::steps::op(|| eigenvalues_impl(m, complex))
+}
+
+fn eigenvalues_impl(m: &Mat, complex: bool) -> R<Vec<Sym>> {
     let n = m.len();
     if m.iter().any(|r| r.len() != n) {
         return Err("the matrix must be square".into());
@@ -594,13 +690,17 @@ pub type Eigen = (Sym, usize, Vec<Vec<Sym>>);
 /// Eigenvalues with multiplicities and eigenvector bases. Inexact
 /// eigenvalues get numeric eigenvectors (checked: `‖Av − λv‖` small).
 pub fn eigenvectors(m: &Mat, complex: bool) -> R<Vec<Eigen>> {
-    Ok(eigenvectors_full(m, complex)?.0)
+    Ok(eigenvectors_full_impl(m, complex)?.0)
 }
 
 /// [`eigenvectors`] with the conditions assumed by symbolic pivots of
 /// `A − λI` (`a − b ≠ 0` for a basis that degenerates when a = b).
 pub fn eigenvectors_full(m: &Mat, complex: bool) -> R<(Vec<Eigen>, Vec<Sym>)> {
-    let vals = eigenvalues(m, complex)?;
+    super::steps::op(|| eigenvectors_full_impl(m, complex))
+}
+
+fn eigenvectors_full_impl(m: &Mat, complex: bool) -> R<(Vec<Eigen>, Vec<Sym>)> {
+    let vals = eigenvalues_impl(m, complex)?;
     let mut assumptions: Vec<Sym> = Vec::new();
     let mut out: Vec<Eigen> = Vec::new();
     for v in vals {
@@ -611,7 +711,7 @@ pub fn eigenvectors_full(m: &Mat, complex: bool) -> R<(Vec<Eigen>, Vec<Sym>)> {
         let basis = if v.has_float() || m.iter().flatten().any(Sym::has_float) {
             vec![numeric_eigenvector(m, &v)?]
         } else {
-            let red = rref_full(&shifted(m, &v))?;
+            let red = rref_full_impl(&shifted(m, &v))?;
             for c in &red.assumptions {
                 if !assumptions.contains(c) {
                     assumptions.push(c.clone());

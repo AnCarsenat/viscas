@@ -89,5 +89,5 @@ fn integral_steps() {
     let v = ev("steps(integrate(x e^x, x))");
     assert!(v.contains("integration by parts"), "{v}");
     let v = ev("steps(limit(sin(x)/x, x, 0))");
-    assert!(v.contains("series"), "{v}");
+    assert!(v.contains("L'Hôpital"), "{v}");
 }

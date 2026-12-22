@@ -24,58 +24,60 @@ use crate::syntax::CmpOp;
 /// diverges (…)" (terms not tending to 0, partial sums tending to ±∞ or
 /// oscillating). Divergent series are never given a finite value.
 pub fn summation(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Result<Sym, String> {
-    const NONE: &str = "no closed form found for this sum";
-    if let Some(s) = as_infinity(b) {
-        if s < 0 {
-            return Err(NONE.into());
+    super::steps::op(|| {
+        const NONE: &str = "no closed form found for this sum";
+        if let Some(s) = as_infinity(b) {
+            if s < 0 {
+                return Err(NONE.into());
+            }
+            // Known series (ζ, η, power series of elementary functions,
+            // arithmetico-geometric) before the term test: alternating terms
+            // like (-1)^k/k have no limit as an expression in k.
+            match known_series(f, k, a) {
+                Some(TermSum::Value(v)) => {
+                    let v = tidy(&v);
+                    record("known series", || (f.clone(), v.clone()));
+                    return Ok(v);
+                }
+                Some(TermSum::Diverges(m)) => return Err(m),
+                None => {}
+            }
+            // Necessary condition: the terms tend to 0.
+            match limit(f, k, &Point::PosInf, Dir::Both) {
+                Ok(Lim::Fin(l)) if l.is_exact_zero() => {}
+                Ok(Lim::Fin(l)) => {
+                    return Err(match super::approx::sign(&l) {
+                        Some(std::cmp::Ordering::Greater) => "the series diverges (→ ∞)".into(),
+                        Some(std::cmp::Ordering::Less) => "the series diverges (→ -∞)".into(),
+                        _ => "the series diverges (its terms do not tend to 0)".into(),
+                    });
+                }
+                Ok(Lim::PosInf) => return Err("the series diverges (→ ∞)".into()),
+                Ok(Lim::NegInf) => return Err("the series diverges (→ -∞)".into()),
+                Err(e) if e.0.contains("does not exist") => {
+                    return Err("the series diverges (it oscillates)".into());
+                }
+                Err(_) => {}
+            }
+            let n = Sym::var("_n");
+            let partial = sum_closed(f, k, a, &n).ok_or(NONE)?;
+            let r = match limit(&partial, "_n", &Point::PosInf, Dir::Both) {
+                Ok(Lim::Fin(v)) => v,
+                Ok(Lim::PosInf) => return Err("the series diverges (→ ∞)".into()),
+                Ok(Lim::NegInf) => return Err("the series diverges (→ -∞)".into()),
+                Err(e) if e.0.contains("does not exist") => {
+                    return Err("the series diverges (it oscillates)".into());
+                }
+                Err(_) => return Err(NONE.into()),
+            };
+            record("limit of the partial sums", || (partial.clone(), r.clone()));
+            return Ok(r);
         }
-        // Known series (ζ, η, power series of elementary functions,
-        // arithmetico-geometric) before the term test: alternating terms
-        // like (-1)^k/k have no limit as an expression in k.
-        match known_series(f, k, a) {
-            Some(TermSum::Value(v)) => {
-                let v = tidy(&v);
-                record("known series", || (f.clone(), v.clone()));
-                return Ok(v);
-            }
-            Some(TermSum::Diverges(m)) => return Err(m),
-            None => {}
-        }
-        // Necessary condition: the terms tend to 0.
-        match limit(f, k, &Point::PosInf, Dir::Both) {
-            Ok(Lim::Fin(l)) if l.is_exact_zero() => {}
-            Ok(Lim::Fin(l)) => {
-                return Err(match super::approx::sign(&l) {
-                    Some(std::cmp::Ordering::Greater) => "the series diverges (→ ∞)".into(),
-                    Some(std::cmp::Ordering::Less) => "the series diverges (→ -∞)".into(),
-                    _ => "the series diverges (its terms do not tend to 0)".into(),
-                });
-            }
-            Ok(Lim::PosInf) => return Err("the series diverges (→ ∞)".into()),
-            Ok(Lim::NegInf) => return Err("the series diverges (→ -∞)".into()),
-            Err(e) if e.0.contains("does not exist") => {
-                return Err("the series diverges (it oscillates)".into());
-            }
-            Err(_) => {}
-        }
-        let n = Sym::var("_n");
-        let partial = sum_closed(f, k, a, &n).ok_or(NONE)?;
-        let r = match limit(&partial, "_n", &Point::PosInf, Dir::Both) {
-            Ok(Lim::Fin(v)) => v,
-            Ok(Lim::PosInf) => return Err("the series diverges (→ ∞)".into()),
-            Ok(Lim::NegInf) => return Err("the series diverges (→ -∞)".into()),
-            Err(e) if e.0.contains("does not exist") => {
-                return Err("the series diverges (it oscillates)".into());
-            }
-            Err(_) => return Err(NONE.into()),
-        };
-        record("limit of the partial sums", || (partial.clone(), r.clone()));
-        return Ok(r);
-    }
-    let r = sum_closed(f, k, a, b).ok_or(NONE)?;
-    let r = tidy(&r);
-    record("closed form of the sum", || (f.clone(), r.clone()));
-    Ok(r)
+        let r = sum_closed(f, k, a, b).ok_or(NONE)?;
+        let r = tidy(&r);
+        record("closed form of the sum", || (f.clone(), r.clone()));
+        Ok(r)
+    })
 }
 
 fn tidy(r: &Sym) -> Sym {
@@ -664,20 +666,22 @@ fn telescoping(t: &Sym, k: &str, a: &Sym, b: &Sym) -> Option<Sym> {
 
 /// `∏_{k=a}^{b} f(k)`.
 pub fn product(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Result<Sym, String> {
-    const NONE: &str = "no closed form found for this product";
-    if as_infinity(b).is_some() {
-        let n = Sym::var("_n");
-        let partial = product(f, k, a, &n)?;
-        return match limit(&partial, "_n", &Point::PosInf, Dir::Both) {
-            Ok(Lim::Fin(s)) => Ok(s),
-            Ok(_) => Err("the product diverges".into()),
-            Err(e) if e.0.contains("does not exist") => {
-                Err("the product diverges (it oscillates)".into())
-            }
-            Err(_) => Err(NONE.into()),
-        };
-    }
-    product_closed(f, k, a, b).ok_or_else(|| NONE.to_string())
+    super::steps::op(|| {
+        const NONE: &str = "no closed form found for this product";
+        if as_infinity(b).is_some() {
+            let n = Sym::var("_n");
+            let partial = product(f, k, a, &n)?;
+            return match limit(&partial, "_n", &Point::PosInf, Dir::Both) {
+                Ok(Lim::Fin(s)) => Ok(s),
+                Ok(_) => Err("the product diverges".into()),
+                Err(e) if e.0.contains("does not exist") => {
+                    Err("the product diverges (it oscillates)".into())
+                }
+                Err(_) => Err(NONE.into()),
+            };
+        }
+        product_closed(f, k, a, b).ok_or_else(|| NONE.to_string())
+    })
 }
 
 fn product_closed(f: &Sym, k: &str, a: &Sym, b: &Sym) -> Option<Sym> {

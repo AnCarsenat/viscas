@@ -32,7 +32,20 @@ use super::diff::diff;
 use super::expr::{Func, Node, Sym, work_prec};
 use super::poly::{Poly, is_poly_in, sym_coeffs};
 use super::simplify::simplify;
-use super::steps::record;
+use super::steps::{Term, record, record_note};
+
+thread_local! {
+    /// The unknown of the current `solve` (for step display).
+    static UNKNOWN: std::cell::RefCell<String> = std::cell::RefCell::new("x".to_string());
+}
+
+fn unknown() -> String {
+    UNKNOWN.with(|u| u.borrow().clone())
+}
+
+fn unknown_sym() -> Sym {
+    Sym::var(&unknown())
+}
 use crate::number::Number;
 use crate::syntax::CmpOp;
 
@@ -107,10 +120,21 @@ fn param_name(e: &Sym) -> String {
 /// Solves an equation (`lhs = rhs` or an expression `= 0`) or an
 /// inequality for `x`.
 pub fn solve(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
+    super::steps::op(|| solve_impl(eq, x, opts))
+}
+
+fn solve_impl(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
+    let saved = UNKNOWN.with(|u| u.replace(x.to_string()));
+    let r = solve_body(eq, x, opts);
+    UNKNOWN.with(|u| *u.borrow_mut() = saved);
+    r
+}
+
+fn solve_body(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
     if let Node::Rel(_, ops) = eq.node()
         && ops.iter().any(|o| *o != CmpOp::Eq)
     {
-        return solve_inequality(eq, x).map(|s| match s {
+        return solve_inequality_impl(eq, x).map(|s| match s {
             Some(v) => Solution::Intervals(v),
             None => Solution::All,
         });
@@ -139,16 +163,39 @@ pub fn solve(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
         param: param_name(&f),
     };
     let cands = solve_zero(&f, x, &ctx, 0)?;
+    let raw = cands.clone();
     let sols = finalize(&f, x, cands, &ctx, opts.domain);
-    record("check solutions", || {
-        (
-            Sym::eq(f.clone(), Sym::zero()),
-            Sym::rel(
-                vec![Sym::var(x), Sym::raw_add(sols.clone())],
-                vec![CmpOp::Eq],
-            ),
-        )
-    });
+    let dropped = raw.len() > sols.len();
+    let same = || {
+        let key = |v: &[Sym]| {
+            let mut t: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            t.sort();
+            t
+        };
+        key(&raw) == key(&sols)
+    };
+    if !dropped && same() {
+        return Ok(Solution::Values(sols));
+    }
+    record_note(
+        if dropped {
+            "check solutions"
+        } else {
+            "simplify"
+        },
+        || {
+            (
+                Term::solutions(x, &raw),
+                Term::solutions(x, &sols),
+                if dropped {
+                    "substitute back; candidates that do not satisfy the equation are dropped"
+                        .into()
+                } else {
+                    String::new()
+                },
+            )
+        },
+    );
     Ok(Solution::Values(sols))
 }
 
@@ -219,7 +266,7 @@ fn solve_abs_cases(f: &Sym, x: &str, opts: &SolveOptions) -> R<Option<Solution>>
         if !rest.is_empty() {
             return Ok(None);
         }
-        let Ok(sol) = solve(&Sym::eq(g, Sym::zero()), x, opts) else {
+        let Ok(sol) = solve_impl(&Sym::eq(g, Sym::zero()), x, opts) else {
             return Ok(None);
         };
         match sol {
@@ -499,7 +546,12 @@ fn solve_zero(f: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Vec<Sym>> {
         .filter(|p| p.has_var(x))
         .collect();
     if parts.len() >= 2 || (parts.len() == 1 && parts[0] != n) {
-        record("zero product rule", || (n.clone(), fz.clone()));
+        record("factor", || {
+            (
+                Sym::eq(n.clone(), Sym::zero()),
+                Sym::eq(fz.clone(), Sym::zero()),
+            )
+        });
         let mut out = Vec::new();
         for p in parts {
             out.extend(solve_zero(&p, x, ctx, depth + 1)?);
@@ -536,7 +588,12 @@ fn poly_candidates(n: &Sym, c: &[Sym], x: &str, ctx: &Ctx) -> R<Vec<Sym>> {
         0 => Ok(Vec::new()),
         1 => {
             let r = -get(0) / get(1);
-            record("solve the linear equation", || (n.clone(), r.clone()));
+            record("solve the linear equation", || {
+                (
+                    Sym::eq(n.clone(), Sym::zero()),
+                    Term::solutions(x, std::slice::from_ref(&r)),
+                )
+            });
             Ok(vec![r])
         }
         2 => Ok(quadratic(&get(2), &get(1), &get(0))),
@@ -559,10 +616,16 @@ fn poly_candidates(n: &Sym, c: &[Sym], x: &str, ctx: &Ctx) -> R<Vec<Sym>> {
 fn quadratic(a: &Sym, b: &Sym, c: &Sym) -> Vec<Sym> {
     let disc = expand(&(b.powi(2) - Sym::int(4) * a * c));
     let two_a = Sym::int(2) * a;
+    let xv = unknown_sym();
+    let lhs = || Sym::eq(a * xv.powi(2) + b * &xv + c, Sym::zero());
     if disc.is_exact_zero() {
         let r = -b / &two_a;
-        record("quadratic formula (double root)", || {
-            (a * Sym::var("x").powi(2) + b * Sym::var("x") + c, r.clone())
+        record_note("quadratic formula (double root)", || {
+            (
+                lhs(),
+                Term::solutions(&unknown(), std::slice::from_ref(&r)),
+                "Δ = b² − 4ac = 0: x = −b/(2a)".to_string(),
+            )
         });
         return vec![r];
     }
@@ -579,10 +642,11 @@ fn quadratic(a: &Sym, b: &Sym, c: &Sym) -> Vec<Sym> {
     } else {
         (-b + &s) / &two_a
     };
-    record("quadratic formula", || {
+    record_note("quadratic formula", || {
         (
-            Sym::rel(vec![Sym::var("Δ"), disc.clone()], vec![CmpOp::Eq]),
-            Sym::raw_add(vec![r1.clone(), r2.clone()]),
+            lhs(),
+            Term::solutions(&unknown(), &[r1.clone(), r2.clone()]),
+            format!("Δ = b² − 4ac = {disc}; x = (−b ± √Δ)/(2a)"),
         )
     });
     vec![r1, r2]
@@ -597,26 +661,29 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
         return out;
     }
     let (_, facs) = p.factor_checked();
-    if facs.len() > 1 || facs.first().is_some_and(|f| f.1 > 1) {
-        record("factor", || {
-            let x = Sym::var("x");
-            (
-                p.to_sym(&x),
-                Sym::raw_mul(
-                    facs.iter()
-                        .map(|(f, m, _)| {
-                            if *m == 1 {
-                                f.to_sym(&x)
-                            } else {
-                                Sym::raw_pow(f.to_sym(&x), Sym::int(*m as i64))
-                            }
-                        })
-                        .collect(),
-                ),
-            )
-        });
+    let x = unknown_sym();
+    let factored = facs.len() > 1 || facs.first().is_some_and(|f| f.1 > 1);
+    let product = || {
+        Sym::eq(
+            Sym::raw_mul(
+                facs.iter()
+                    .map(|(f, m, _)| {
+                        if *m == 1 {
+                            f.to_sym(&x)
+                        } else {
+                            Sym::raw_pow(f.to_sym(&x), Sym::int(*m as i64))
+                        }
+                    })
+                    .collect(),
+            ),
+            Sym::zero(),
+        )
+    };
+    if factored {
+        record("factor", || (Sym::eq(p.to_sym(&x), Sym::zero()), product()));
     }
-    for (f, m, proven) in facs {
+    let linear_only = facs.len() == 1 && facs[0].0.deg() == 1;
+    for (f, m, proven) in facs.iter().cloned() {
         // A factor whose factorization search was cut short by a budget
         // may still be reducible: numeric roots (≈) unless the degree-≤3
         // formulas apply (valid for any cubic).
@@ -628,6 +695,24 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
         for r in roots {
             out.push((r, m));
         }
+    }
+    if factored {
+        record_note("zero product rule", || {
+            let roots: Vec<Sym> = out.iter().map(|(r, _)| r.clone()).collect();
+            (
+                product(),
+                Term::solutions(&unknown(), &roots),
+                "a·b = 0 ⇔ a = 0 or b = 0".to_string(),
+            )
+        });
+    } else if linear_only {
+        record("solve the linear equation", || {
+            let roots: Vec<Sym> = out.iter().map(|(r, _)| r.clone()).collect();
+            (
+                Sym::eq(p.to_sym(&x), Sym::zero()),
+                Term::solutions(&unknown(), &roots),
+            )
+        });
     }
     out
 }
@@ -1431,6 +1516,10 @@ fn domain_points(e: &Sym, x: &str, out: &mut Vec<Sym>) {
 /// Real solution set of a (chained) inequality in `x`: `None` means all
 /// reals.
 pub fn solve_inequality(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
+    super::steps::op(|| solve_inequality_impl(rel, x))
+}
+
+fn solve_inequality_impl(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
     let Node::Rel(items, ops) = rel.node() else {
         return fail("expected an inequality");
     };
@@ -1708,9 +1797,13 @@ pub fn domain_holds_at(conds: &[Sym], x: &str, t: f64) -> bool {
 /// dropped, an identity becomes the domain itself, and inequalities are
 /// intersected with it. Conditions on other symbols are ignored.
 pub fn solve_in_domain(eq: &Sym, x: &str, opts: &SolveOptions, conds: &[Sym]) -> R<Solution> {
+    super::steps::op(|| solve_in_domain_impl(eq, x, opts, conds))
+}
+
+fn solve_in_domain_impl(eq: &Sym, x: &str, opts: &SolveOptions, conds: &[Sym]) -> R<Solution> {
     let links = domain_links(conds, x);
     if links.is_empty() {
-        return solve(eq, x, opts);
+        return solve_impl(eq, x, opts);
     }
     if let Node::Rel(items, ops) = eq.node()
         && ops.iter().any(|o| *o != CmpOp::Eq)
@@ -1730,9 +1823,9 @@ pub fn solve_in_domain(eq: &Sym, x: &str, opts: &SolveOptions, conds: &[Sym]) ->
                 None => Solution::All,
             });
         }
-        return solve(eq, x, opts);
+        return solve_impl(eq, x, opts);
     }
-    Ok(match solve(eq, x, opts)? {
+    Ok(match solve_impl(eq, x, opts)? {
         Solution::Values(v) => Solution::Values(
             v.into_iter()
                 .filter(|c| in_domain(&links, x, c, opts.complex))
@@ -1770,6 +1863,10 @@ pub const ASSUME: &str = "_assuming";
 /// (an empty list if there is none). Underdetermined linear systems give
 /// one parametric solution in terms of the free variables.
 pub fn solve_system(eqs: &[Sym], vars: &[String], opts: &SolveOptions) -> R<Vec<Assignment>> {
+    super::steps::op(|| solve_system_impl(eqs, vars, opts))
+}
+
+fn solve_system_impl(eqs: &[Sym], vars: &[String], opts: &SolveOptions) -> R<Vec<Assignment>> {
     let mut fs = Vec::with_capacity(eqs.len());
     for e in eqs {
         let f = as_zero_form(e)?;

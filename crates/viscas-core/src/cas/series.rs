@@ -466,32 +466,36 @@ pub fn series_at_infinity(e: &Sym, x: &str, sign: i64, hi: i64) -> Option<Ser> {
 /// `series(e, x, a, n)`: the Taylor (or Laurent) polynomial of `e` at
 /// `x = a` with the terms of order `< n` in `x − a`.
 pub fn series(e: &Sym, x: &str, a: &Sym, n: i64) -> Option<Sym> {
-    let s = series_at(e, x, a, n)?;
-    let t = if a.is_exact_zero() {
-        Sym::var(x)
-    } else {
-        Sym::var(x) - a
-    };
-    let c: Vec<Sym> = s.c.iter().map(super::simplify::simplify).collect();
-    let r = Ser::new(s.lo, c, n.min(s.hi)).to_sym_raw(&t);
-    record("series expansion", || (e.clone(), r.clone()));
-    Some(r)
+    super::steps::op(|| {
+        let s = series_at(e, x, a, n)?;
+        let t = if a.is_exact_zero() {
+            Sym::var(x)
+        } else {
+            Sym::var(x) - a
+        };
+        let c: Vec<Sym> = s.c.iter().map(super::simplify::simplify).collect();
+        let r = Ser::new(s.lo, c, n.min(s.hi)).to_sym_raw(&t);
+        record("series expansion", || (e.clone(), r.clone()));
+        Some(r)
+    })
 }
 
 /// Expansion for `x → ±∞` in powers of `1/x`, terms of order `< n` in
 /// `1/x`.
 pub fn series_infinity(e: &Sym, x: &str, sign: i64, n: i64) -> Option<Sym> {
-    let s = series_at_infinity(e, x, sign, n)?;
-    let t = Sym::int(sign) / Sym::var(x);
-    let r = Sym::add(
-        s.c.iter()
-            .enumerate()
-            .filter(|(i, _)| s.lo + (*i as i64) < n)
-            .map(|(i, c)| super::simplify::simplify(c) * t.powi(s.lo + i as i64))
-            .collect(),
-    );
-    record("series expansion at infinity", || (e.clone(), r.clone()));
-    Some(r)
+    super::steps::op(|| {
+        let s = series_at_infinity(e, x, sign, n)?;
+        let t = Sym::int(sign) / Sym::var(x);
+        let r = Sym::add(
+            s.c.iter()
+                .enumerate()
+                .filter(|(i, _)| s.lo + (*i as i64) < n)
+                .map(|(i, c)| super::simplify::simplify(c) * t.powi(s.lo + i as i64))
+                .collect(),
+        );
+        record("series expansion at infinity", || (e.clone(), r.clone()));
+        Some(r)
+    })
 }
 
 impl Ser {

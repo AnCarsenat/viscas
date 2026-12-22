@@ -17,9 +17,11 @@ const MAX_TERMS: usize = 20_000;
 /// Distributes products and positive integer powers over sums, everywhere
 /// in the expression (`(x + 1)^2 → x^2 + 2x + 1`).
 pub fn expand(e: &Sym) -> Sym {
-    let r = expand_rec(e);
-    record("expand", || (e.clone(), r.clone()));
-    r
+    super::steps::op(|| {
+        let r = expand_rec(e);
+        record("expand", || (e.clone(), r.clone()));
+        r
+    })
 }
 
 fn expand_rec(e: &Sym) -> Sym {
@@ -202,12 +204,14 @@ pub fn denominator(e: &Sym) -> Sym {
 
 /// Combines into a single fraction `n/d` (numerator expanded).
 pub fn together(e: &Sym) -> Sym {
-    let (n, d) = numer_denom(e);
-    let r = expand(&n) / d;
-    record("combine over a common denominator", || {
-        (e.clone(), r.clone())
-    });
-    r
+    super::steps::op(|| {
+        let (n, d) = numer_denom(e);
+        let r = expand(&n) / d;
+        record("combine over a common denominator", || {
+            (e.clone(), r.clone())
+        });
+        r
+    })
 }
 
 // ----- cancel ------------------------------------------------------------------
@@ -242,9 +246,11 @@ fn univariate_pair(a: &MPoly, b: &MPoly) -> Option<(Sym, Poly, Poly)> {
 /// `(x^2 - 1)/(x - 1) → x + 1`. Returns `n/d` with both expanded, the
 /// denominator primitive with a positive leading coefficient.
 pub fn cancel(e: &Sym) -> Sym {
-    let r = cancel_rec(e);
-    record("cancel common factors", || (e.clone(), r.clone()));
-    r
+    super::steps::op(|| {
+        let r = cancel_rec(e);
+        record("cancel common factors", || (e.clone(), r.clone()));
+        r
+    })
 }
 
 fn cancel_rec(e: &Sym) -> Sym {
@@ -330,9 +336,11 @@ fn finish(num: Sym, den: Sym) -> Sym {
 /// denominator separately). Non-polynomial atoms (`sin x`) act as
 /// variables.
 pub fn factor(e: &Sym) -> Sym {
-    let r = factor_rec(e);
-    record("factor", || (e.clone(), r.clone()));
-    r
+    super::steps::op(|| {
+        let r = factor_rec(e);
+        record("factor", || (e.clone(), r.clone()));
+        r
+    })
 }
 
 fn factor_rec(e: &Sym) -> Sym {
@@ -513,30 +521,32 @@ pub fn degree(e: &Sym, x: &str) -> Option<usize> {
 
 /// Collects powers of `x`: `a x + b x + c → (a + b)x + c`.
 pub fn collect(e: &Sym, x: &str) -> Sym {
-    let ex = expand_rec(e);
-    let Some(c) = sym_coeffs(&ex, x) else {
-        return ex;
-    };
-    let xv = Sym::var(x);
-    let terms: Vec<Sym> = c
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, k)| !k.is_exact_zero())
-        .map(|(i, k)| {
-            let p = xv.powi(i as i64);
-            if i == 0 {
-                k.clone()
-            } else if matches!(k.node(), Node::Add(_)) {
-                Sym::raw_mul(vec![k.clone(), p])
-            } else {
-                k.clone() * p
-            }
-        })
-        .collect();
-    let r = Sym::raw_add(terms);
-    record("collect powers", || (e.clone(), r.clone()));
-    r
+    super::steps::op(|| {
+        let ex = expand_rec(e);
+        let Some(c) = sym_coeffs(&ex, x) else {
+            return ex;
+        };
+        let xv = Sym::var(x);
+        let terms: Vec<Sym> = c
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, k)| !k.is_exact_zero())
+            .map(|(i, k)| {
+                let p = xv.powi(i as i64);
+                if i == 0 {
+                    k.clone()
+                } else if matches!(k.node(), Node::Add(_)) {
+                    Sym::raw_mul(vec![k.clone(), p])
+                } else {
+                    k.clone() * p
+                }
+            })
+            .collect();
+        let r = Sym::raw_add(terms);
+        record("collect powers", || (e.clone(), r.clone()));
+        r
+    })
 }
 
 // ----- partial fractions -------------------------------------------------------------
@@ -544,71 +554,73 @@ pub fn collect(e: &Sym, x: &str) -> Sym {
 /// Partial fraction decomposition of a rational function of `x` with
 /// rational coefficients.
 pub fn partfrac(e: &Sym, x: &str) -> Option<Sym> {
-    let c = cancel_rec(e);
-    let (n, d) = numer_denom(&c);
-    let pn = Poly::from_sym(&expand_rec(&n), x)?;
-    let pd = Poly::from_sym(&expand_rec(&d), x)?;
-    if pd.is_zero() {
-        return None;
-    }
-    let xv = Sym::var(x);
-    if pd.deg() == 0 {
-        return Some(c);
-    }
-    let (q, r) = pn.divrem(&pd);
-    let (kd, facs) = pd.factor();
-    let r = r.scale(&(BigRational::one() / &kd));
-    // D = ∏ f^m (monic up to the constant kd).
-    let mut dpoly = Poly::constant(BigRational::one());
-    for (f, m) in &facs {
-        dpoly = dpoly.mul(&f.pow(*m));
-    }
-    let n_unknowns = dpoly.deg();
-    // Basis polynomials x^i · D / f^j.
-    let mut basis: Vec<(usize, usize, usize, Poly)> = Vec::new();
-    for (fi, (f, m)) in facs.iter().enumerate() {
-        for j in 1..=*m {
-            let cof = dpoly.divrem(&f.pow(j)).0;
-            for i in 0..f.deg() {
-                let mut xi = vec![BigRational::zero(); i + 1];
-                xi[i] = BigRational::one();
-                basis.push((fi, j, i, cof.mul(&Poly::new(xi))));
-            }
+    super::steps::op(|| {
+        let c = cancel_rec(e);
+        let (n, d) = numer_denom(&c);
+        let pn = Poly::from_sym(&expand_rec(&n), x)?;
+        let pd = Poly::from_sym(&expand_rec(&d), x)?;
+        if pd.is_zero() {
+            return None;
         }
-    }
-    if basis.len() != n_unknowns {
-        return None;
-    }
-    // Linear system: Σ a_k basis_k = r (coefficient-wise).
-    let mut mat: Vec<Vec<BigRational>> = (0..n_unknowns)
-        .map(|row| {
-            let mut v: Vec<BigRational> = basis.iter().map(|b| b.3.coeff(row)).collect();
-            v.push(r.coeff(row));
-            v
-        })
-        .collect();
-    let sol = solve_rational_system(&mut mat, n_unknowns)?;
-    let mut terms = vec![q.to_sym(&xv)];
-    for (fi, (f, m)) in facs.iter().enumerate() {
-        for j in 1..=*m {
-            let mut numer = Poly::zero();
-            for (k, b) in basis.iter().enumerate() {
-                if b.0 == fi && b.1 == j {
-                    let mut xi = vec![BigRational::zero(); b.2 + 1];
-                    xi[b.2] = sol[k].clone();
-                    numer = numer.add(&Poly::new(xi));
+        let xv = Sym::var(x);
+        if pd.deg() == 0 {
+            return Some(c);
+        }
+        let (q, r) = pn.divrem(&pd);
+        let (kd, facs) = pd.factor();
+        let r = r.scale(&(BigRational::one() / &kd));
+        // D = ∏ f^m (monic up to the constant kd).
+        let mut dpoly = Poly::constant(BigRational::one());
+        for (f, m) in &facs {
+            dpoly = dpoly.mul(&f.pow(*m));
+        }
+        let n_unknowns = dpoly.deg();
+        // Basis polynomials x^i · D / f^j.
+        let mut basis: Vec<(usize, usize, usize, Poly)> = Vec::new();
+        for (fi, (f, m)) in facs.iter().enumerate() {
+            for j in 1..=*m {
+                let cof = dpoly.divrem(&f.pow(j)).0;
+                for i in 0..f.deg() {
+                    let mut xi = vec![BigRational::zero(); i + 1];
+                    xi[i] = BigRational::one();
+                    basis.push((fi, j, i, cof.mul(&Poly::new(xi))));
                 }
             }
-            if numer.is_zero() {
-                continue;
-            }
-            let fs = f.to_sym(&xv);
-            terms.push(numer.to_sym(&xv) * Sym::pow(fs, Sym::int(-(j as i64))));
         }
-    }
-    let res = Sym::add(terms);
-    record("partial fractions", || (e.clone(), res.clone()));
-    Some(res)
+        if basis.len() != n_unknowns {
+            return None;
+        }
+        // Linear system: Σ a_k basis_k = r (coefficient-wise).
+        let mut mat: Vec<Vec<BigRational>> = (0..n_unknowns)
+            .map(|row| {
+                let mut v: Vec<BigRational> = basis.iter().map(|b| b.3.coeff(row)).collect();
+                v.push(r.coeff(row));
+                v
+            })
+            .collect();
+        let sol = solve_rational_system(&mut mat, n_unknowns)?;
+        let mut terms = vec![q.to_sym(&xv)];
+        for (fi, (f, m)) in facs.iter().enumerate() {
+            for j in 1..=*m {
+                let mut numer = Poly::zero();
+                for (k, b) in basis.iter().enumerate() {
+                    if b.0 == fi && b.1 == j {
+                        let mut xi = vec![BigRational::zero(); b.2 + 1];
+                        xi[b.2] = sol[k].clone();
+                        numer = numer.add(&Poly::new(xi));
+                    }
+                }
+                if numer.is_zero() {
+                    continue;
+                }
+                let fs = f.to_sym(&xv);
+                terms.push(numer.to_sym(&xv) * Sym::pow(fs, Sym::int(-(j as i64))));
+            }
+        }
+        let res = Sym::add(terms);
+        record("partial fractions", || (e.clone(), res.clone()));
+        Some(res)
+    })
 }
 
 /// Gauss–Jordan elimination on an augmented square rational system.

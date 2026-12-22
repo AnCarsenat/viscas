@@ -132,6 +132,7 @@
 //! `((5·km)/h) to (m/s)`.
 
 pub mod ast;
+mod latex;
 pub mod lexer;
 pub mod parser;
 pub mod token;
