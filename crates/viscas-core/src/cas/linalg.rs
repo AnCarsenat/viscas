@@ -265,6 +265,7 @@ fn det_parts(m: &Mat) -> R<(Sym, Vec<Sym>, i64)> {
     let mut a: Mat = m.iter().map(|r| r.iter().map(tidy).collect()).collect();
     let mut factors = Vec::new();
     let mut sign = 1;
+    let mut swaps = 0usize;
     for c in 0..n {
         crate::number::check_interrupt().map_err(|e| e.to_string())?;
         let mut p = None;
@@ -283,6 +284,7 @@ fn det_parts(m: &Mat) -> R<(Sym, Vec<Sym>, i64)> {
         if p != c {
             a.swap(p, c);
             sign = -sign;
+            swaps += 1;
         }
         let pv = a[c][c].clone();
         factors.push(pv.clone());
@@ -304,8 +306,8 @@ fn det_parts(m: &Mat) -> R<(Sym, Vec<Sym>, i64)> {
                 m.clone(),
                 tri,
                 format!(
-                    "row operations; {} row swap(s): det = {}product of the diagonal",
-                    usize::from(sign < 0),
+                    "row operations; {swaps} row swap{}: det = {}product of the diagonal",
+                    if swaps == 1 { "" } else { "s" },
                     if sign < 0 { "−" } else { "" }
                 ),
             )
@@ -468,15 +470,16 @@ pub fn conditions(m: &Mat, pivots: &[Sym], full_rank: bool) -> R<Conditions> {
         }
     }
     if !singular.is_empty() {
-        record("singular when", || {
+        record_note("singular when", || {
             (
-                d.clone(),
-                Sym::raw_add(
+                Term::Determinant(m.clone()),
+                Term::Equations(
                     singular
                         .iter()
                         .map(|f| Sym::eq(f.clone(), Sym::zero()))
                         .collect(),
                 ),
+                format!("det = {d} vanishes when any of these holds"),
             )
         });
     }
@@ -628,8 +631,15 @@ fn charpoly_impl(m: &Mat, var: &str) -> R<Sym> {
     }
     check_size(&shifted(m, &Sym::var(var)))?;
     let l = Sym::var(var);
-    let p = expand(&det_raw(&shifted(m, &l))?);
-    record("characteristic polynomial", || (l.clone(), p.clone()));
+    let s = shifted(m, &l);
+    let p = expand(&det_raw(&s)?);
+    record_note("characteristic polynomial", || {
+        (
+            Term::Determinant(s.clone()),
+            p.clone(),
+            format!("det(A − {var}·I)"),
+        )
+    });
     Ok(p)
 }
 
@@ -649,7 +659,13 @@ fn eigenvalues_impl(m: &Mat, complex: bool) -> R<Vec<Sym>> {
     check_size(&s)?;
     // Unexpanded determinant keeps triangular factors ((a − λ)²).
     let p = det_raw(&s)?;
-    record("characteristic polynomial", || (l.clone(), expand(&p)));
+    record_note("characteristic polynomial", || {
+        (
+            Term::Determinant(s.clone()),
+            expand(&p),
+            "det(A − λ·I)".to_string(),
+        )
+    });
     let vals = roots(&p, "_λ", true).map_err(|e| e.0)?;
     if !complex && vals.iter().any(|v| !is_real(v)) {
         return Err(

@@ -98,3 +98,9 @@ fn term_latex() {
     let sub = Term::integral(&Sym::var("_u").apply(super::expr::Func::Cos), "_u");
     assert_eq!(sub.to_latex(), "\\int \\cos\\left(u\\right) \\, du");
 }
+
+#[test]
+fn log_with_base() {
+    // log(x, b) is the logarithm of x in base b.
+    assert_eq!(ast("log(8, 2)"), "\\log_{2}\\left(8\\right)");
+}

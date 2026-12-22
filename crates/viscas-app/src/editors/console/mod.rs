@@ -475,14 +475,32 @@ impl Console {
     /// The "N steps ▸" disclosure line and the derivation it reveals,
     /// shown under a result row.
     fn steps_disclosure(&self, sid: StepsId) -> Option<(gtk::Box, gtk::Revealer)> {
-        let d = self
-            .inner
-            .ctx
-            .engine()
-            .with(|e| e.console_steps(sid).cloned())?;
+        use crate::widgets::derivation::{disclosure_label, view};
+        let ctx = self.inner.ctx.clone();
+        if !ctx.engine().with(|e| e.has_console_steps(sid)) {
+            return None;
+        }
+        // The derivation is built (cleaned, formatted) only when shown.
+        let shown = move |revealer: &gtk::Revealer| -> Option<String> {
+            let d = ctx.engine().with(|e| e.console_steps(sid).cloned())?;
+            if revealer.child().is_none() {
+                let child: gtk::Widget = if d.is_empty() {
+                    gtk::Label::builder()
+                        .label("no steps to show")
+                        .xalign(0.0)
+                        .css_classes(["steps-note"])
+                        .build()
+                        .upcast()
+                } else {
+                    view(&d).upcast()
+                };
+                revealer.set_child(Some(&child));
+            }
+            Some(disclosure_label(Some(&d), true))
+        };
         let expanded = EXPANDED.with_borrow(|set| set.contains(&sid));
         let toggle = gtk::ToggleButton::builder()
-            .label(crate::widgets::derivation::disclosure_label(&d, expanded))
+            .label(disclosure_label(None, false))
             .active(expanded)
             .halign(gtk::Align::Start)
             .tooltip_text("Show the step-by-step derivation (Ctrl+Shift+D)")
@@ -493,18 +511,20 @@ impl Console {
             .transition_duration(120)
             .reveal_child(expanded)
             .build();
-        if expanded {
-            revealer.set_child(Some(&crate::widgets::derivation::view(&d)));
+        if expanded && let Some(label) = shown(&revealer) {
+            toggle.set_label(&label);
         }
         toggle.connect_toggled(glib::clone!(
             #[weak]
             revealer,
             move |t| {
                 let on = t.is_active();
-                t.set_label(&crate::widgets::derivation::disclosure_label(&d, on));
-                if on && revealer.child().is_none() {
-                    revealer.set_child(Some(&crate::widgets::derivation::view(&d)));
-                }
+                let label = if on {
+                    shown(&revealer).unwrap_or_else(|| disclosure_label(None, true))
+                } else {
+                    disclosure_label(None, false)
+                };
+                t.set_label(&label);
                 revealer.set_reveal_child(on);
                 EXPANDED.with_borrow_mut(|set| {
                     if on {

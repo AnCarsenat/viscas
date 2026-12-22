@@ -18,6 +18,7 @@
 //! with an "… N more steps" marker.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fmt;
 
 use super::expr::Sym;
@@ -60,6 +61,18 @@ pub enum Term {
     /// `t0 ± t1 ± …`; `true` marks a subtracted term.
     Combo(Vec<(bool, Term)>),
     Matrix(Vec<Vec<Sym>>),
+    /// `[A | B]`: the first `split` columns, a bar, the rest.
+    Augmented {
+        rows: Vec<Vec<Sym>>,
+        split: usize,
+    },
+    /// `det(M)`, shown with vertical bars.
+    Determinant(Vec<Vec<Sym>>),
+    /// A system or list of equations / conditions (`eq1, eq2`).
+    Equations(Vec<Sym>),
+    /// A union of intervals given as relations (`x < 1 or 2 ≤ x ≤ 3`);
+    /// empty: no solution.
+    Intervals(Vec<Sym>),
     /// `var = v1 or var = v2 …` (no values: no solution). A value that is
     /// a relation (`x > 2`) is shown as is.
     Solutions {
@@ -124,9 +137,39 @@ impl Term {
     }
 }
 
-/// `_u` → `u`: substitution variables are internal names.
-fn public_names(s: &str) -> String {
-    s.replace("_u", "u")
+/// Internal symbol names of the CAS (substitution variable, eigenvalue
+/// unknown, …), shown without their underscore.
+const INTERNAL_NAMES: &[&str] = &["_u", "_t", "_n", "_λ", "_probe"];
+
+/// Shows internal names (`_u`) as `u`. Only whole name tokens are
+/// rewritten: a user name such as `v_up` is left alone.
+pub fn public_names(s: &str) -> String {
+    if !s.contains('_') {
+        return s.to_string();
+    }
+    let is_name_char = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let mut prev: Option<char> = None;
+    'outer: while let Some(c) = rest.chars().next() {
+        // A digit before the name is a coefficient (`4_λ` is `4·_λ`).
+        if c == '_' && !prev.is_some_and(|p| p.is_alphabetic() || p == '_') {
+            for name in INTERNAL_NAMES {
+                if let Some(after) = rest.strip_prefix(name)
+                    && !after.chars().next().is_some_and(is_name_char)
+                {
+                    out.push_str(&name[1..]);
+                    prev = name.chars().last();
+                    rest = after;
+                    continue 'outer;
+                }
+            }
+        }
+        out.push(c);
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 fn wrap_text(f: &Sym) -> String {
@@ -143,6 +186,7 @@ impl fmt::Display for Term {
         match self {
             Term::Expr(s) => write!(f, "{s}"),
             Term::Derivative { f: e, var, order } => {
+                let var = &public_names(var);
                 if *order == 1 {
                     write!(f, "d/d{var} {}", wrap_text(e))
                 } else {
@@ -153,12 +197,12 @@ impl fmt::Display for Term {
                 f: e,
                 var,
                 bounds: None,
-            } => write!(f, "∫ {} d{var}", wrap_text(e)),
+            } => write!(f, "∫ {} d{}", wrap_text(e), public_names(var)),
             Term::Integral {
                 f: e,
                 var,
                 bounds: Some((lo, hi)),
-            } => write!(f, "∫({lo}, {hi}) {} d{var}", wrap_text(e)),
+            } => write!(f, "∫({lo}, {hi}) {} d{}", wrap_text(e), public_names(var)),
             Term::Limit { f: e, var, to, dir } => {
                 let side = match dir {
                     Dir::Both => "",
@@ -213,6 +257,46 @@ impl fmt::Display for Term {
                     f.write_str("]")?;
                 }
                 f.write_str("]")
+            }
+            Term::Augmented { rows, split } => {
+                f.write_str("[")?;
+                for (i, r) in rows.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("; ")?;
+                    }
+                    for (j, v) in r.iter().enumerate() {
+                        if j == *split {
+                            f.write_str(" |")?;
+                        }
+                        if j > 0 {
+                            f.write_str(" ")?;
+                        }
+                        write!(f, "{v}")?;
+                    }
+                }
+                f.write_str("]")
+            }
+            Term::Determinant(rows) => write!(f, "det({})", Term::Matrix(rows.clone())),
+            Term::Equations(items) => {
+                for (k, e) in items.iter().enumerate() {
+                    if k > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                Ok(())
+            }
+            Term::Intervals(items) => {
+                if items.is_empty() {
+                    return f.write_str("no solution");
+                }
+                for (k, e) in items.iter().enumerate() {
+                    if k > 0 {
+                        f.write_str(" or ")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                Ok(())
             }
             Term::Solutions { var, values } => {
                 if values.is_empty() {
@@ -291,7 +375,7 @@ impl Step {
         if let Some(n) = &self.note {
             s.push_str(&format!(
                 " \\quad \\text{{{}}}",
-                latex_text(&public_names(n))
+                note_latex(&public_names(n))
             ));
         }
         s
@@ -299,7 +383,7 @@ impl Step {
 }
 
 /// Escapes text for `\text{…}`.
-fn latex_text(s: &str) -> String {
+pub(crate) fn latex_text(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         match c {
@@ -309,8 +393,57 @@ fn latex_text(s: &str) -> String {
                 out.push(c);
             }
             '^' => out.push_str("\\^{}"),
+            '~' => out.push_str("\\textasciitilde{}"),
             _ => out.push(c),
         }
+    }
+    out
+}
+
+/// A note for `\text{…}`: escaped, with the math symbols the plain-text
+/// notes use (`Δ`, `′`, `ⁿ⁻¹`, `√`, `⇔`…) as inline math.
+pub(crate) fn note_latex(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        let math = match c {
+            'Δ' => "\\Delta",
+            'λ' => "\\lambda",
+            'π' => "\\pi",
+            'θ' => "\\theta",
+            '′' => "'",
+            '√' => "\\surd",
+            '∫' => "\\int",
+            '∑' => "\\sum",
+            '⇔' => "\\Leftrightarrow",
+            '→' => "\\to",
+            '←' => "\\leftarrow",
+            '↔' => "\\leftrightarrow",
+            '≠' => "\\neq",
+            '≤' => "\\leq",
+            '≥' => "\\geq",
+            '±' => "\\pm",
+            '·' => "\\cdot",
+            '∞' => "\\infty",
+            '⁻' => "^{-}",
+            '¹' => "^{1}",
+            '²' => "^{2}",
+            '³' => "^{3}",
+            'ⁿ' => "^{n}",
+            'ᵘ' => "^{u}",
+            'ᵍ' => "^{g}",
+            '⁺' => "^{+}",
+            _ => {
+                if c == '−' {
+                    out.push('-');
+                } else {
+                    out.push_str(&latex_text(c.encode_utf8(&mut [0; 4])));
+                }
+                continue;
+            }
+        };
+        out.push('$');
+        out.push_str(math);
+        out.push('$');
     }
     out
 }
@@ -368,6 +501,11 @@ pub fn enabled() -> bool {
     QUIET.with(Cell::get) == 0 && TRACE.with(|t| t.borrow().is_some())
 }
 
+/// The trace is at [`MAX_STEPS`] (further steps are dropped).
+fn full() -> bool {
+    TRACE.with(|t| t.borrow().as_ref().is_some_and(|v| v.len() >= MAX_STEPS))
+}
+
 fn push(step: Step) {
     if step.before == step.after {
         return;
@@ -383,7 +521,7 @@ fn push(step: Step) {
 
 /// Records a step if tracing is on. `make` is only called when recording.
 pub fn record<A: Into<Term>, B: Into<Term>>(rule: &str, make: impl FnOnce() -> (A, B)) {
-    if !enabled() {
+    if !enabled() || full() {
         return;
     }
     let (before, after) = make();
@@ -395,7 +533,7 @@ pub fn record_note<A: Into<Term>, B: Into<Term>>(
     rule: &str,
     make: impl FnOnce() -> (A, B, String),
 ) {
-    if !enabled() {
+    if !enabled() || full() {
         return;
     }
     let (before, after, note) = make();
@@ -435,37 +573,116 @@ pub fn attempt<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
     r
 }
 
+/// The current length of the trace (for [`rewind`]).
+pub fn mark() -> usize {
+    TRACE.with(|t| t.borrow().as_ref().map_or(0, Vec::len))
+}
+
+/// Drops the steps recorded since `mark` (an abandoned attempt).
+pub fn rewind(mark: usize) {
+    TRACE.with(|t| {
+        if let Some(v) = t.borrow_mut().as_mut() {
+            v.truncate(mark);
+        }
+    });
+}
+
+/// [`attempt`] for any result: the steps `f` recorded are dropped unless
+/// `keep(&result)`.
+pub fn attempt_if<T>(f: impl FnOnce() -> T, keep: impl FnOnce(&T) -> bool) -> T {
+    if !enabled() {
+        return f();
+    }
+    let mark = TRACE.with(|t| t.borrow().as_ref().map_or(0, Vec::len));
+    let r = f();
+    if !keep(&r) {
+        TRACE.with(|t| {
+            if let Some(v) = t.borrow_mut().as_mut() {
+                v.truncate(mark);
+            }
+        });
+    }
+    r
+}
+
+/// Runs `f` recording into a separate list that is returned rather than
+/// added to the current trace (empty when tracing is off).
+/// Restores the outer trace state when a [`capture`] or [`trace`] ends,
+/// also when `f` panics (the inner steps are then discarded, never
+/// reattached to the outer trace).
+struct Restore {
+    outer: Option<Option<Vec<Step>>>,
+    quiet: Option<u32>,
+    nest: Option<u32>,
+}
+
+impl Restore {
+    /// Takes the inner steps and puts the outer state back; `merge`
+    /// appends the inner steps to the outer trace.
+    fn finish(mut self, merge: bool) -> Vec<Step> {
+        let outer = self.outer.take().expect("restored once");
+        let steps = TRACE.with(|t| {
+            let mut b = t.borrow_mut();
+            let steps = b.take().unwrap_or_default();
+            *b = outer;
+            if merge && let Some(o) = b.as_mut() {
+                o.extend(steps.iter().cloned());
+            }
+            steps
+        });
+        self.restore_counters();
+        steps
+    }
+
+    fn restore_counters(&mut self) {
+        if let Some(q) = self.quiet.take() {
+            QUIET.with(|c| c.set(q));
+        }
+        if let Some(n) = self.nest.take() {
+            NEST.with(|c| c.set(n));
+        }
+    }
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            // Unwinding: drop the inner steps.
+            let _ = TRACE.try_with(|t| {
+                if let Ok(mut b) = t.try_borrow_mut() {
+                    *b = outer;
+                }
+            });
+        }
+        self.restore_counters();
+    }
+}
+
 /// Runs `f` recording into a separate list that is returned rather than
 /// added to the current trace (empty when tracing is off).
 pub fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<Step>) {
     if !enabled() {
         return (f(), Vec::new());
     }
-    let outer = TRACE.with(|t| t.borrow_mut().replace(Vec::new()));
+    let guard = Restore {
+        outer: Some(TRACE.with(|t| t.borrow_mut().replace(Vec::new()))),
+        quiet: None,
+        nest: None,
+    };
     let r = f();
-    let steps = TRACE.with(|t| std::mem::replace(&mut *t.borrow_mut(), outer));
-    (r, steps.unwrap_or_default())
+    (r, guard.finish(false))
 }
 
 /// Runs `f` with tracing on; returns its result and the recorded steps.
 /// Nested traces are merged into the outer one.
 pub fn trace<T>(f: impl FnOnce() -> T) -> (T, Vec<Step>) {
-    let outer = TRACE.with(|t| t.borrow_mut().replace(Vec::new()));
-    let saved_quiet = QUIET.with(|q| q.replace(0));
-    let saved_nest = NEST.with(|n| n.replace(0));
+    let guard = Restore {
+        outer: Some(TRACE.with(|t| t.borrow_mut().replace(Vec::new()))),
+        quiet: Some(QUIET.with(|q| q.replace(0))),
+        nest: Some(NEST.with(|n| n.replace(0))),
+    };
     let r = f();
-    QUIET.with(|q| q.set(saved_quiet));
-    NEST.with(|n| n.set(saved_nest));
-    let steps = TRACE.with(|t| {
-        let mut b = t.borrow_mut();
-        let steps = b.take().unwrap_or_default();
-        if let Some(mut o) = outer {
-            o.extend(steps.iter().cloned());
-            *b = Some(o);
-        }
-        steps
-    });
-    (r, steps)
+    (r, guard.finish(true))
 }
 
 /// Rules that are routine normalizations: a run of them is shown as one
@@ -509,60 +726,47 @@ impl Derivation {
     /// keeps at most `cap` rows (the first `cap − 2`, an
     /// [`Entry::Elided`] marker, and the last step).
     pub fn build(steps: Vec<Step>, result: Option<Term>, cap: usize) -> Derivation {
-        let key = |s: &Step| (s.before.to_text(), s.after.to_text());
-        // No-ops and repeats.
-        let mut clean: Vec<Step> = Vec::with_capacity(steps.len());
+        // No-ops and repeats (keys computed once).
+        let mut seen: HashSet<(String, String, String)> = HashSet::new();
+        let mut clean: Vec<(Step, String, String)> = Vec::with_capacity(steps.len());
         for s in steps {
-            let (b, a) = key(&s);
-            if b == a {
+            let (b, a) = (s.before.to_text(), s.after.to_text());
+            if b == a || !seen.insert((s.rule.clone(), b.clone(), a.clone())) {
                 continue;
             }
-            if clean
-                .iter()
-                .any(|p| p.rule == s.rule && key(p) == (b.clone(), a.clone()))
-            {
-                continue;
-            }
-            clean.push(s);
+            clean.push((s, b, a));
         }
-        // Group normalization runs.
+        // Group runs of normalizations that chain (each starts where the
+        // previous one ended): their net effect is one rewrite.
         let mut grouped: Vec<Step> = Vec::with_capacity(clean.len());
         let mut i = 0;
         while i < clean.len() {
-            if !is_normalization(&clean[i].rule) {
-                grouped.push(clean[i].clone());
-                i += 1;
-                continue;
-            }
             let mut j = i;
-            while j + 1 < clean.len() && is_normalization(&clean[j + 1].rule) {
-                j += 1;
+            if is_normalization(&clean[i].0.rule) {
+                while j + 1 < clean.len()
+                    && is_normalization(&clean[j + 1].0.rule)
+                    && clean[j + 1].1 == clean[j].2
+                {
+                    j += 1;
+                }
             }
             if j == i {
-                grouped.push(clean[i].clone());
-            } else {
-                let first = &clean[i];
-                let last = &clean[j];
-                // The run's net effect: from the first expression to the
-                // last one that is not just a piece of it.
-                let s = Step::new("simplify", first.before.clone(), last.after.clone());
-                if key(&s).0 != key(&s).1 {
-                    grouped.push(s);
-                }
+                grouped.push(clean[i].0.clone());
+            } else if clean[i].1 != clean[j].2 {
+                grouped.push(Step::new(
+                    "simplify",
+                    clean[i].0.before.clone(),
+                    clean[j].0.after.clone(),
+                ));
             }
             i = j + 1;
         }
-        // End at the result.
-        if let (Some(r), Some(last)) = (result, grouped.last_mut()) {
-            let rt = r.to_text();
-            if last.after.to_text() != rt {
-                if is_normalization(&last.rule) && last.before.to_text() != rt {
-                    last.after = r;
-                } else {
-                    let from = last.after.clone();
-                    grouped.push(Step::new("simplify", from, r));
-                }
-            }
+        // End at the result with an explicit final step.
+        if let (Some(r), Some(last)) = (result, grouped.last())
+            && last.after.to_text() != r.to_text()
+        {
+            let from = last.after.clone();
+            grouped.push(Step::new("simplify", from, r));
         }
         let cap = cap.max(3);
         let mut entries: Vec<Entry> = Vec::with_capacity(grouped.len().min(cap));
@@ -627,7 +831,7 @@ impl Derivation {
                         latex_text(&s.title())
                     );
                     if let Some(n) = &s.note {
-                        r.push_str(&format!("\\ ({})", latex_text(&public_names(n))));
+                        r.push_str(&format!("\\ ({})", note_latex(&public_names(n))));
                     }
                     r
                 }

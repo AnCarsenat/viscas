@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 
-use viscas_core::cas::{Derivation, Term, trace};
+use viscas_core::cas::{Derivation, Step, Term, trace};
 use viscas_core::eval::{
     AngleUnit, BUILTINS, ErrorKind, EvalError, Outcome, Session, StatementKind, Value,
     canonical_name, format_value,
@@ -76,6 +76,26 @@ pub struct ConsoleItem {
 
 /// Identifies a console result's derivation.
 pub type StepsId = u64;
+
+/// Next [`StepsId`] (process-wide).
+static NEXT_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A console result's raw trace, turned into a [`Derivation`] on first
+/// use (cleaning and formatting cost nothing until steps are shown).
+#[derive(Debug)]
+struct KeptSteps {
+    raw: std::cell::RefCell<Option<(Vec<Step>, Option<Term>)>>,
+    built: std::cell::OnceCell<Derivation>,
+}
+
+impl KeptSteps {
+    fn get(&self) -> &Derivation {
+        self.built.get_or_init(|| {
+            let (raw, result) = self.raw.borrow_mut().take().unwrap_or_default();
+            Derivation::build(raw, result, viscas_core::cas::steps::DEFAULT_CAP)
+        })
+    }
+}
 
 /// How many console derivations are kept (the most recent ones).
 pub const STEPS_KEPT: usize = 64;
@@ -156,18 +176,24 @@ pub(crate) struct ConsoleState {
     /// The plan of the last automatic add ([`Engine::take_added_plan`]).
     added_plan: Option<Vec<NodeContent>>,
     /// Derivations of recent results, oldest first.
-    derivations: VecDeque<(StepsId, Derivation)>,
-    next_steps: StepsId,
+    derivations: VecDeque<(StepsId, KeptSteps)>,
     /// [`Engine::node_steps`] cache: node → (value revision, derivation).
     node_steps: std::cell::RefCell<HashMap<NodeId, (u64, Option<Derivation>)>>,
 }
 
 impl ConsoleState {
     /// Keeps `d` (dropping the oldest beyond [`STEPS_KEPT`]); its id.
-    fn keep_derivation(&mut self, d: Derivation) -> StepsId {
-        self.next_steps += 1;
-        let id = self.next_steps;
-        self.derivations.push_back((id, d));
+    fn keep_steps(&mut self, raw: Vec<Step>, result: Option<Term>) -> StepsId {
+        // Unique across engines (documents), so a UI keying state by id
+        // never confuses two documents' derivations.
+        let id = NEXT_STEPS.fetch_add(1, Ordering::Relaxed);
+        self.derivations.push_back((
+            id,
+            KeptSteps {
+                raw: std::cell::RefCell::new(Some((raw, result))),
+                built: std::cell::OnceCell::new(),
+            },
+        ));
         while self.derivations.len() > STEPS_KEPT {
             self.derivations.pop_front();
         }
@@ -327,12 +353,20 @@ impl Engine {
 
     /// The derivation of a console result ([`ConsoleItem::steps`]);
     /// `None` once it is older than the last [`STEPS_KEPT`].
+    /// Built on first access (an empty derivation if every recorded step
+    /// turned out to be a no-op).
     pub fn console_steps(&self, id: StepsId) -> Option<&Derivation> {
         self.console
             .derivations
             .iter()
             .find(|(i, _)| *i == id)
-            .map(|(_, d)| d)
+            .map(|(_, d)| d.get())
+    }
+
+    /// Whether the derivation of a console result is still kept, without
+    /// building it.
+    pub fn has_console_steps(&self, id: StepsId) -> bool {
+        self.console.derivations.iter().any(|(i, _)| *i == id)
     }
 
     /// The derivation of a node's value when it comes from a CAS call
@@ -360,6 +394,9 @@ impl Engine {
             NodeKind::Variable { expr } => expr.clone(),
             _ => return None,
         };
+        if !has_cas_call(&expr) {
+            return None;
+        }
         if !matches!(self.scene().status(id), viscas_scene::Status::Ok) {
             return None;
         }
@@ -469,10 +506,7 @@ impl Engine {
                     && matches!(item.kind, ItemKind::Value | ItemKind::Definition { .. })
                 {
                     let result = last_value.as_ref().and_then(result_term);
-                    let d = Derivation::build(steps, result, viscas_core::cas::steps::DEFAULT_CAP);
-                    if !d.is_empty() {
-                        item.steps = Some(self.console.keep_derivation(d));
-                    }
+                    item.steps = Some(self.console.keep_steps(steps, result));
                 }
                 true
             }
@@ -979,4 +1013,22 @@ fn relation_label(k: &StatementKind) -> &'static str {
 /// symbolic expression); `None` for lists, matrices and the like.
 fn result_term(v: &Value) -> Option<Term> {
     v.as_sym().map(Term::Expr)
+}
+
+/// Whether `text` calls a CAS function (`integrate(…)`, `solve(…)`) or
+/// uses the calculus notation (`d/dx`, `∫`): only then can its value have
+/// a derivation.
+fn has_cas_call(text: &str) -> bool {
+    use viscas_core::syntax::TokenKind;
+    if text.contains('∫') || text.contains("d/d") {
+        return true;
+    }
+    let (tokens, _) = viscas_core::syntax::lexer::lex(text);
+    tokens.windows(2).any(|w| match (&w[0].kind, &w[1].kind) {
+        (TokenKind::Ident(n), TokenKind::LParen) => {
+            let canon = canonical_name(n);
+            BUILTINS.iter().any(|b| b.symbolic && b.name == canon)
+        }
+        _ => false,
+    })
 }

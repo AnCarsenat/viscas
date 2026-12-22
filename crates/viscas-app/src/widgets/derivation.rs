@@ -46,7 +46,7 @@ pub fn rows(d: &Derivation) -> Vec<Row> {
                     rule: s.title(),
                     before: render::math_markup(&s.before.to_text()),
                     after: render::math_markup(&s.after.to_text()),
-                    note: s.note.as_ref().map(|t| t.replace("_u", "u")),
+                    note: s.note.as_ref().map(|t| viscas_engine::public_names(t)),
                     plain: s.to_plain(),
                     latex: s.to_latex(),
                 });
@@ -62,8 +62,13 @@ pub fn rows(d: &Derivation) -> Vec<Row> {
     out
 }
 
-/// Summary for the collapsed disclosure: `Steps ▸ (3)`.
-pub fn disclosure_label(d: &Derivation, expanded: bool) -> String {
+/// Label of the disclosure: `Steps ▸` while collapsed (the derivation
+/// is not built yet), `3 steps ▾` once shown.
+pub fn disclosure_label(d: Option<&Derivation>, expanded: bool) -> String {
+    let arrow = if expanded { "▾" } else { "▸" };
+    let Some(d) = d else {
+        return format!("Steps {arrow}");
+    };
     let n: usize = d
         .entries
         .iter()
@@ -72,7 +77,6 @@ pub fn disclosure_label(d: &Derivation, expanded: bool) -> String {
             StepEntry::Elided(k) => *k,
         })
         .sum();
-    let arrow = if expanded { "▾" } else { "▸" };
     let s = if n == 1 { "step" } else { "steps" };
     format!("{n} {s} {arrow}")
 }
@@ -267,8 +271,8 @@ mod tests {
             panic!()
         };
         assert_eq!(*number, 50);
-        assert_eq!(disclosure_label(&d, false), "50 steps ▸");
-        assert_eq!(disclosure_label(&d, true), "50 steps ▾");
+        assert_eq!(disclosure_label(Some(&d), true), "50 steps ▾");
+        assert_eq!(disclosure_label(None, false), "Steps ▸");
     }
 
     #[test]

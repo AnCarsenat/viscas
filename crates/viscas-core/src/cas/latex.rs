@@ -407,6 +407,14 @@ fn wrap_operand(f: &Sym) -> String {
     }
 }
 
+/// `a & b \\ c & d`.
+fn matrix_body(rows: &[Vec<Sym>]) -> String {
+    rows.iter()
+        .map(|r| r.iter().map(Sym::to_latex).collect::<Vec<_>>().join(" & "))
+        .collect::<Vec<_>>()
+        .join(" \\\\ ")
+}
+
 /// LaTeX for a step term.
 pub(crate) fn term_latex(t: &Term) -> String {
     match t {
@@ -481,14 +489,7 @@ pub(crate) fn term_latex(t: &Term) -> String {
             out
         }
         Term::Matrix(rows) => {
-            let body: Vec<String> = rows
-                .iter()
-                .map(|r| r.iter().map(Sym::to_latex).collect::<Vec<_>>().join(" & "))
-                .collect();
-            format!(
-                "\\begin{{pmatrix}} {} \\end{{pmatrix}}",
-                body.join(" \\\\ ")
-            )
+            format!("\\begin{{pmatrix}} {} \\end{{pmatrix}}", matrix_body(rows))
         }
         Term::Solutions { var, values } => {
             if values.is_empty() {
@@ -507,6 +508,42 @@ pub(crate) fn term_latex(t: &Term) -> String {
                 .collect::<Vec<_>>()
                 .join(" \\quad\\text{or}\\quad ")
         }
-        Term::Text(s) => format!("\\text{{{}}}", s.replace('{', "\\{").replace('}', "\\}")),
+        Term::Text(s) => format!("\\text{{{}}}", super::steps::note_latex(s)),
+        Term::Augmented { rows, split } => {
+            let n = rows.first().map_or(0, Vec::len);
+            let spec: String = (0..n)
+                .map(|j| if j == *split { "|c" } else { "c" })
+                .collect();
+            format!(
+                "\\left(\\begin{{array}}{{{spec}}} {} \\end{{array}}\\right)",
+                matrix_body(rows)
+            )
+        }
+        Term::Determinant(rows) => {
+            format!("\\begin{{vmatrix}} {} \\end{{vmatrix}}", matrix_body(rows))
+        }
+        Term::Equations(items) => {
+            if items.len() == 1 {
+                return items[0].to_latex();
+            }
+            format!(
+                "\\begin{{cases}} {} \\end{{cases}}",
+                items
+                    .iter()
+                    .map(Sym::to_latex)
+                    .collect::<Vec<_>>()
+                    .join(" \\\\ ")
+            )
+        }
+        Term::Intervals(items) => {
+            if items.is_empty() {
+                return "\\text{no solution}".into();
+            }
+            items
+                .iter()
+                .map(Sym::to_latex)
+                .collect::<Vec<_>>()
+                .join(" \\quad\\text{or}\\quad ")
+        }
     }
 }

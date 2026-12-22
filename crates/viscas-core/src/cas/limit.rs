@@ -103,7 +103,8 @@ fn limit_impl(e: &Sym, x: &str, point: &Point, dir: Dir) -> R<Lim> {
     // rather than the series expansion the solver used.
     let mut steps = steps;
     if steps.iter().any(|s| s.rule == "series expansion") {
-        BUDGET.with(|b| b.set(0));
+        // Bounded: the alternative is only for display.
+        BUDGET.with(|b| b.set(MAX_CALLS - ALT_CALLS));
         let (alt, alt_steps) = capture(|| lhopital(e, x, point, dir, 0));
         if let Ok(Some(l)) = alt {
             let l = match l {
@@ -156,6 +157,9 @@ thread_local! {
 }
 
 const MAX_CALLS: u32 = 4000;
+
+/// Work allowed for the L'Hôpital derivation shown instead of a series.
+const ALT_CALLS: u32 = 300;
 
 fn lim_rec(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Lim> {
     if depth > 8 {
@@ -573,6 +577,9 @@ fn lhopital(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<L
             continue;
         };
         let q = super::algebra::cancel(&(&dn / &dd));
+        // One attempt per form: a form that does not settle the limit
+        // leaves no steps.
+        let mark = super::steps::mark();
         record_note("L'Hôpital's rule", || {
             (
                 limit_term(&(n.clone() / d.clone()), x, point, dir),
@@ -586,7 +593,7 @@ fn lhopital(e: &Sym, x: &str, point: &Point, dir: Dir, depth: u32) -> R<Option<L
         match lim_rec(&q, x, point, dir, depth + 1) {
             Ok(l) => return Ok(Some(l)),
             Err(e) if is_definite_failure(&e) => return Err(e),
-            Err(_) => {}
+            Err(_) => super::steps::rewind(mark),
         }
     }
     Ok(None)

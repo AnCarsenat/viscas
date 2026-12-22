@@ -76,3 +76,35 @@ fn node_values_from_cas_calls() {
     let d = e.node_steps(f).unwrap();
     assert!(d.rules().contains(&"product rule"), "{:?}", d.rules());
 }
+
+#[test]
+fn derivation_ids_are_unique_across_engines() {
+    let mut a = engine();
+    let mut b = engine();
+    let ia = a.console_eval("factor(x^2 - 1)").results[0].steps.unwrap();
+    let ib = b.console_eval("factor(x^2 - 1)").results[0].steps.unwrap();
+    assert_ne!(ia, ib);
+    assert!(a.console_steps(ib).is_none());
+}
+
+#[test]
+fn derivations_are_kept_raw_until_asked() {
+    let mut e = engine();
+    let id = e.console_eval("integrate(x e^x, x)").results[0]
+        .steps
+        .unwrap();
+    assert!(e.has_console_steps(id));
+    // Building twice gives the same derivation.
+    let first = e.console_steps(id).unwrap().clone();
+    assert_eq!(e.console_steps(id).unwrap(), &first);
+    assert!(!e.has_console_steps(id + 10_000));
+}
+
+#[test]
+fn node_steps_skip_values_without_cas_calls() {
+    let mut e = engine();
+    let a = var(&mut e, "a", "2^10 + sqrt(16)");
+    assert!(e.node_steps(a).is_none());
+    let d = var(&mut e, "D", "diff(x^2 sin(x), x)");
+    assert!(e.node_steps(d).is_some());
+}

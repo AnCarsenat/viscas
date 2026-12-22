@@ -289,14 +289,26 @@ fn build_ends_at_the_result() {
     );
     assert_eq!(d.rules(), ["product rule", "simplify"]);
     assert_eq!(d.steps().last().unwrap().after.to_text(), "c");
-    // A trailing normalization is extended instead.
+    // The result is never attached to an earlier step: an explicit final
+    // step is appended.
     let d = Derivation::build(
         vec![st("product rule", "a", "b"), st("simplify", "b", "c")],
         Some(Term::Text("d".into())),
         40,
     );
-    assert_eq!(d.rules(), ["product rule", "simplify"]);
-    assert_eq!(d.steps().last().unwrap().after.to_text(), "d");
+    assert_eq!(d.rules(), ["product rule", "simplify", "simplify"]);
+    let last = d.steps().last().unwrap();
+    assert_eq!(
+        (last.before.to_text(), last.after.to_text()),
+        ("c".into(), "d".into())
+    );
+    // No extra step when the last one already ends at the result.
+    let d = Derivation::build(
+        vec![st("factor", "a", "b")],
+        Some(Term::Text("b".into())),
+        40,
+    );
+    assert_eq!(d.rules(), ["factor"]);
 }
 
 #[test]
@@ -326,4 +338,196 @@ fn plain_and_latex_export() {
     );
     assert!(tex.contains("\\text{Integration by parts}"), "{tex}");
     assert!(tex.trim_end().ends_with("\\end{align*}"));
+}
+
+// ----- review fixes: every step relates its two sides -------------------------
+
+fn find<'a>(d: &'a Derivation, rule: &str) -> &'a Step {
+    d.steps()
+        .find(|s| s.rule == rule)
+        .unwrap_or_else(|| panic!("no {rule:?} in\n{}", d.to_plain()))
+}
+
+#[test]
+fn absolute_value_cases_are_one_true_step() {
+    let d = assert_rules(
+        "solve(abs(x - 1) = 2, x)",
+        &["cases of the absolute values"],
+    );
+    let s = find(&d, "cases of the absolute values");
+    assert_eq!(s.before.to_text(), "|x - 1| - 2 = 0");
+    assert_eq!(s.after.to_text(), "x = -1 or x = 3");
+    // The sign cases' own steps stay out of the trace.
+    assert_eq!(d.steps().count(), 2, "{}", d.to_plain());
+}
+
+#[test]
+fn biquadratic_substitutes_y() {
+    let d = assert_rules(
+        "solve(x^4 - 2x^2 - 1 = 0, x)",
+        &["substitute", "quadratic formula", "back-substitute"],
+    );
+    let sub = find(&d, "substitute");
+    assert_eq!(sub.after.to_text(), "y^2 - 2y - 1 = 0");
+    assert_eq!(sub.note.as_deref(), Some("y = x^2"));
+    assert!(
+        find(&d, "quadratic formula")
+            .after
+            .to_text()
+            .starts_with("y = ")
+    );
+    assert!(
+        find(&d, "back-substitute")
+            .after
+            .to_text()
+            .starts_with("x = ")
+    );
+}
+
+#[test]
+fn cubic_formulas_relate_the_equation_to_its_solutions() {
+    let d = assert_rules(
+        "solve(t^3 - 3t + 1 = 0, t)",
+        &["trigonometric form of the cubic"],
+    );
+    let s = find(&d, "trigonometric form of the cubic");
+    assert_eq!(s.before.to_text(), "t^3 - 3t + 1 = 0");
+    assert!(matches!(&s.after, Term::Solutions { var, values } if var == "t" && values.len() == 3));
+    let d = assert_rules("solve(x^3 + x + 1 = 0, x)", &["Cardano's formula"]);
+    assert_eq!(
+        find(&d, "Cardano's formula").before.to_text(),
+        "x^3 + x + 1 = 0"
+    );
+}
+
+#[test]
+fn sign_chart_gives_an_interval_set() {
+    let d = assert_rules("solve(x^2 > 4, x)", &["sign chart"]);
+    let s = find(&d, "sign chart");
+    assert!(matches!(s.after, Term::Intervals(_)));
+    assert_eq!(s.after.to_text(), "x < -2 or x > 2");
+}
+
+#[test]
+fn linear_systems_show_the_augmented_matrix() {
+    let d = assert_rules(
+        "solve([x + y = 3, x - y = 1], [x, y])",
+        &["Gaussian elimination"],
+    );
+    let s = find(&d, "Gaussian elimination");
+    assert_eq!(s.before.to_text(), "[1 1 | 3; 1 -1 | 1]");
+    assert_eq!(s.after.to_text(), "[1 0 | 2; 0 1 | 1]");
+    assert!(s.before.to_latex().contains("\\begin{array}{cc|c}"));
+}
+
+#[test]
+fn resultant_shows_the_system() {
+    let d = assert_rules(
+        "solve([x^2 + y^2 = 5, x y = 2], [x, y])",
+        &["resultant", "factor", "substitute"],
+    );
+    let s = find(&d, "resultant");
+    assert!(matches!(&s.before, Term::Equations(v) if v.len() == 2));
+    assert_eq!(s.after.to_text(), "y^4 - 5y^2 + 4 = 0");
+    // The back-solve names its own unknown.
+    assert!(d.steps().any(|s| s.after.to_text().starts_with("y = ")));
+}
+
+#[test]
+fn characteristic_polynomial_shows_the_determinant() {
+    let d = assert_rules(
+        "charpoly([[1, 2], [3, 4]], t)",
+        &["characteristic polynomial"],
+    );
+    let s = find(&d, "characteristic polynomial");
+    assert!(matches!(s.before, Term::Determinant(_)));
+    assert!(s.before.to_latex().starts_with("\\begin{vmatrix}"));
+    let d = assert_rules(
+        "eigenvalues([[2, 1], [1, 2]])",
+        &["characteristic polynomial"],
+    );
+    let text = d.to_plain();
+    assert!(
+        text.contains("λ^2 - 4λ + 3") && !text.contains('_'),
+        "{text}"
+    );
+}
+
+#[test]
+fn row_swaps_are_counted() {
+    let d = assert_rules("det([[0, 1], [1, 0]])", &["triangular form"]);
+    let note = find(&d, "triangular form").note.clone().unwrap();
+    assert!(note.contains("1 row swap:"), "{note}");
+    let d = assert_rules("det([[1, 2], [3, 4]])", &["triangular form"]);
+    let note = find(&d, "triangular form").note.clone().unwrap();
+    assert!(note.contains("0 row swaps"), "{note}");
+}
+
+#[test]
+fn public_names_rewrites_whole_internal_names_only() {
+    use super::steps::public_names;
+    assert_eq!(public_names("∫ cos(_u) d_u"), "∫ cos(u) d_u");
+    assert_eq!(public_names("4_λ + _λ^2"), "4λ + λ^2");
+    assert_eq!(public_names("v_up + x_u + _uv"), "v_up + x_u + _uv");
+    assert_eq!(public_names("_t = e^x"), "t = e^x");
+    // Integration variables are shown publicly by the term itself.
+    let t = Term::integral(&Sym::var("_u"), "_u");
+    assert_eq!(t.to_text(), "∫ u du");
+}
+
+#[test]
+fn grouping_only_merges_chained_normalizations() {
+    let d = Derivation::build(
+        vec![st("expand", "a", "b"), st("factor", "c", "d")],
+        None,
+        40,
+    );
+    assert_eq!(d.rules(), ["expand", "factor"]);
+}
+
+#[test]
+fn trace_state_survives_a_panic() {
+    use super::steps::{enabled, record, trace};
+    let (_, outer) = trace(|| {
+        record("outer", || (Term::Text("a".into()), Term::Text("b".into())));
+        let r = std::panic::catch_unwind(|| {
+            trace(|| {
+                record("inner", || (Term::Text("c".into()), Term::Text("d".into())));
+                panic!("boom");
+            })
+        });
+        assert!(r.is_err());
+        // Still recording into the outer trace.
+        assert!(enabled());
+        record("after", || (Term::Text("e".into()), Term::Text("f".into())));
+    });
+    let rules: Vec<&str> = outer.iter().map(|s| s.rule.as_str()).collect();
+    assert_eq!(
+        rules,
+        ["outer", "after"],
+        "the panicked trace's steps are dropped"
+    );
+    assert!(!enabled());
+}
+
+#[test]
+fn latex_text_and_notes_are_escaped() {
+    let t = Term::Text("50% of a_b & {c} ~ #1".into());
+    assert_eq!(
+        t.to_latex(),
+        "\\text{50\\% of a\\_b \\& \\{c\\} \\textasciitilde{} \\#1}"
+    );
+    let mut s = Step::new(
+        "quadratic formula",
+        Term::Text("p".into()),
+        Term::Text("q".into()),
+    );
+    s.note = Some("Δ = b² − 4ac; (xⁿ)′ = n·xⁿ⁻¹, √Δ".into());
+    let tex = s.to_latex();
+    assert!(tex.contains("$\\Delta$ = b$^{2}$ - 4ac"), "{tex}");
+    assert!(
+        tex.contains("x$^{n}$)$'$ = n$\\cdot$x$^{n}$$^{-}$$^{1}$"),
+        "{tex}"
+    );
+    assert!(tex.contains("$\\surd$$\\Delta$"), "{tex}");
 }

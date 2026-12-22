@@ -234,7 +234,7 @@ fn call(callee: &Expr, args: &[Expr]) -> String {
         ("floor", [a]) => return format!("\\left\\lfloor {}\\right\\rfloor", a.to_latex()),
         ("ceil", [a]) => return format!("\\left\\lceil {}\\right\\rceil", a.to_latex()),
         ("exp", [a]) => return format!("e^{{{}}}", a.to_latex()),
-        ("log", [b, a]) => return format!("\\log_{{{}}}{}", b.to_latex(), paren(&a.to_latex())),
+        ("log", [a, b]) => return format!("\\log_{{{}}}{}", b.to_latex(), paren(&a.to_latex())),
         ("binomial" | "nCr", [n, k]) => {
             return format!("\\binom{{{}}}{{{}}}", n.to_latex(), k.to_latex());
         }
