@@ -15,6 +15,10 @@
 //! (persisted) history, Ctrl+L clears the transcript, Escape clears the input. Space always types: the
 //! window's Space-for-palette key ignores focused text views.
 //!
+//! CAS results carry a step-by-step derivation: an "N steps ▸"
+//! disclosure under the result expands it ([`crate::widgets::derivation`]);
+//! Ctrl+Shift+S (`console.toggle-steps`) toggles the hovered or newest one.
+//!
 //! Completion, signature help, diagnostics, auto-pairing and the inline
 //! value preview come from [`crate::intellisense::Assist`].
 //!
@@ -69,6 +73,9 @@ thread_local! {
     /// The one console session of the app: every Console editor (in any
     /// workspace or area) shows this transcript.
     static SESSION: RefCell<Session> = RefCell::new(Session::default());
+    /// Derivations shown expanded ("N steps ▸"), shared by every console
+    /// editor and kept across re-renders.
+    static EXPANDED: RefCell<std::collections::HashSet<StepsId>> = RefCell::default();
 }
 
 /// Transcript records shared by every console editor.
@@ -132,8 +139,6 @@ struct Inner {
     stick: Cell<bool>,
     /// Error color the transcript was rendered with.
     error_color: RefCell<String>,
-    /// Derivations shown expanded ("Steps ▸"), kept across re-renders.
-    expanded: RefCell<std::collections::HashSet<StepsId>>,
     /// The disclosure button of each derivation on screen.
     step_toggles: RefCell<std::collections::HashMap<StepsId, glib::WeakRef<gtk::ToggleButton>>>,
     /// The entry under the pointer (Ctrl+Shift+S acts on it).
@@ -256,7 +261,6 @@ impl Console {
                 setting_text: Cell::new(false),
                 stick: Cell::new(false),
                 error_color: RefCell::new(error_color(ctx)),
-                expanded: RefCell::default(),
                 step_toggles: RefCell::default(),
                 hovered_entry: Cell::new(None),
                 subs: RefCell::default(),
@@ -468,18 +472,19 @@ impl Console {
         });
     }
 
-    /// The "Steps ▸" disclosure and the derivation under a result row.
-    fn steps_disclosure(&self, sid: StepsId, row: &gtk::Box) -> Option<gtk::Revealer> {
+    /// The "N steps ▸" disclosure line and the derivation it reveals,
+    /// shown under a result row.
+    fn steps_disclosure(&self, sid: StepsId) -> Option<(gtk::Box, gtk::Revealer)> {
         let d = self
             .inner
             .ctx
             .engine()
             .with(|e| e.console_steps(sid).cloned())?;
-        let expanded = self.inner.expanded.borrow().contains(&sid);
+        let expanded = EXPANDED.with_borrow(|set| set.contains(&sid));
         let toggle = gtk::ToggleButton::builder()
             .label(crate::widgets::derivation::disclosure_label(&d, expanded))
             .active(expanded)
-            .valign(gtk::Align::Center)
+            .halign(gtk::Align::Start)
             .tooltip_text("Show the step-by-step derivation (Ctrl+Shift+S)")
             .css_classes(["steps-toggle"])
             .build();
@@ -491,7 +496,6 @@ impl Console {
         if expanded {
             revealer.set_child(Some(&crate::widgets::derivation::view(&d)));
         }
-        let weak = self.downgrade();
         toggle.connect_toggled(glib::clone!(
             #[weak]
             revealer,
@@ -502,23 +506,23 @@ impl Console {
                     revealer.set_child(Some(&crate::widgets::derivation::view(&d)));
                 }
                 revealer.set_reveal_child(on);
-                if let Some(c) = Console::from_weak(&weak) {
-                    let mut set = c.inner.expanded.borrow_mut();
+                EXPANDED.with_borrow_mut(|set| {
                     if on {
                         set.insert(sid);
                     } else {
                         set.remove(&sid);
                     }
-                }
+                });
             }
         ));
-        row.append(&toggle);
+        let line = gtk::Box::builder().margin_start(30).build();
+        line.append(&toggle);
         let mut toggles = self.inner.step_toggles.borrow_mut();
         if toggles.len() > 128 {
             toggles.retain(|_, w| w.upgrade().is_some());
         }
         toggles.insert(sid, toggle.downgrade());
-        Some(revealer)
+        Some((line, revealer))
     }
 
     fn copy_last_result(&self) {
@@ -1341,7 +1345,7 @@ impl Console {
                     .build(),
             );
         }
-        let Some(revealer) = item.steps.and_then(|sid| self.steps_disclosure(sid, &row)) else {
+        let Some((line, revealer)) = item.steps.and_then(|sid| self.steps_disclosure(sid)) else {
             return row.upcast();
         };
         let wrap = gtk::Box::builder()
@@ -1349,7 +1353,8 @@ impl Console {
             .spacing(2)
             .build();
         wrap.append(&row);
-        revealer.set_margin_start(16);
+        wrap.append(&line);
+        revealer.set_margin_start(30);
         wrap.append(&revealer);
         wrap.upcast()
     }
