@@ -451,6 +451,7 @@ impl Console {
                     exact: "console definitions and `ans` forgotten".into(),
                     approx: String::new(),
                     kind: ItemKind::Info,
+                    steps: None,
                 }],
                 ..ConsoleOutput::default()
             },
@@ -1628,6 +1629,7 @@ mod tests {
                 exact: "1".into(),
                 approx: "1".into(),
                 kind,
+                steps: None,
             }],
             ..ConsoleOutput::default()
         }
