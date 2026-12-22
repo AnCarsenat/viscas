@@ -176,6 +176,13 @@ pub fn specs() -> Vec<ActionSpec> {
             Context::Console,
             &["Ctrl+l"],
         ),
+        ActionSpec::new(
+            "console.toggle-steps",
+            "Show/Hide Steps of the Last Result",
+            "Console",
+            Context::Console,
+            &["Ctrl+Shift+d"],
+        ),
     ]);
     EXTRA.with_borrow(|extra| {
         for spec in extra {
@@ -190,6 +197,23 @@ pub fn specs() -> Vec<ActionSpec> {
 mod tests {
     use super::*;
     use crate::keymap::model::{Chord, KeymapPrefs, Preset};
+
+    #[test]
+    fn toggle_steps_keeps_save_as_free() {
+        let list = specs();
+        let steps = list
+            .iter()
+            .find(|s| s.id == "console.toggle-steps")
+            .unwrap();
+        assert_eq!(steps.defaults, vec![Chord::parse("Ctrl+Shift+d").unwrap()]);
+        let km = KeymapPrefs::default();
+        let save_as = Chord::parse("Ctrl+Shift+s").unwrap();
+        assert!(
+            km.conflicts_with(&list, "console.toggle-steps", steps.context, &save_as)
+                .contains(&"win.save-as".to_string()),
+            "Console vs Window stays a reported conflict"
+        );
+    }
 
     #[test]
     fn ids_are_unique_and_every_accelerator_is_registered() {

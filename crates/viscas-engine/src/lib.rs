@@ -56,7 +56,9 @@ pub use complete::{
     Completion, CompletionKind, CompletionSet, Diagnostic, PreviewTask, Scope, Severity,
     SignatureHelp, Snippet, call_at, completion_start, suggest,
 };
-pub use console::{AutoAdd, ConsoleError, ConsoleItem, ConsoleOutput, HISTORY_LIMIT, ItemKind};
+pub use console::{
+    AutoAdd, ConsoleError, ConsoleItem, ConsoleOutput, HISTORY_LIMIT, ItemKind, STEPS_KEPT, StepsId,
+};
 pub use engine::{
     DEFAULT_PALETTE, Engine, EngineError, FeatureHit, FeaturesResult, MAX_FEATURE_CURVES,
     NodeFeaturesTask, builtins_oracle,
@@ -67,4 +69,6 @@ pub use plot::{
     PlotStyle, Rebuild, ViewportId, render,
 };
 pub use settings::EngineSettings;
+pub use viscas_core::cas::steps::{elided_text, public_names};
+pub use viscas_core::cas::{Derivation, Entry as StepEntry, Step, Term as StepTerm};
 pub use worker::{PlotPool, PlotResult};

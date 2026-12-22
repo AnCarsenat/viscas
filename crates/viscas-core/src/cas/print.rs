@@ -13,10 +13,10 @@ use super::expr::{Const, Func, Node, Sym};
 use crate::number::Number;
 use crate::syntax::CmpOp;
 
-const ADD: u8 = 1;
-const MUL: u8 = 2;
-const POW: u8 = 3;
-const ATOM: u8 = 4;
+pub(super) const ADD: u8 = 1;
+pub(super) const MUL: u8 = 2;
+pub(super) const POW: u8 = 3;
+pub(super) const ATOM: u8 = 4;
 
 struct Printer {
     digits: usize,
@@ -38,7 +38,7 @@ impl Sym {
     }
 }
 
-fn prec(s: &Sym) -> u8 {
+pub(super) fn prec(s: &Sym) -> u8 {
     match s.node() {
         Node::Add(_) | Node::Rel(..) => ADD,
         Node::Mul(_) => MUL,
@@ -70,7 +70,7 @@ fn prec(s: &Sym) -> u8 {
 }
 
 /// `Some(n)` if the exponent is `1/n` with n = 2 or 3.
-fn is_root(e: &Sym) -> Option<u32> {
+pub(super) fn is_root(e: &Sym) -> Option<u32> {
     let r = e.as_rational()?;
     if r.numer().to_i64()? != 1 {
         return None;
@@ -409,7 +409,7 @@ impl Printer {
 }
 
 /// Is the leading coefficient a negative real number?
-fn is_negative_display(t: &Sym) -> bool {
+pub(super) fn is_negative_display(t: &Sym) -> bool {
     match t.node() {
         Node::Num(n) => n.is_real() && n.is_negative(),
         Node::Mul(fs) => fs[0]
@@ -420,7 +420,7 @@ fn is_negative_display(t: &Sym) -> bool {
 }
 
 /// `-t` without re-canonicalizing a coefficient into a sum.
-fn negate_display(t: &Sym) -> Sym {
+pub(super) fn negate_display(t: &Sym) -> Sym {
     match t.node() {
         Node::Num(n) => Sym::num(-n),
         Node::Mul(fs) => {

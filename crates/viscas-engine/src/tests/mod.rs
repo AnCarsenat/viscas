@@ -7,6 +7,7 @@ mod document;
 mod eval;
 mod export;
 mod plot;
+mod steps;
 
 use viscas_plot::{Primitive, Rect, View};
 use viscas_scene::{NodeContent, NodeId, SourceField, Status};

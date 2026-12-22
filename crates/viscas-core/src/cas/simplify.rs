@@ -19,7 +19,7 @@ use num_traits::{One, Signed, ToPrimitive};
 
 use super::algebra::{cancel, expand, factor, numer_denom};
 use super::expr::{Func, Node, Sym};
-use super::steps::record;
+use super::steps::{capture, record, record_note};
 
 fn complexity(e: &Sym) -> (usize, usize) {
     (e.size(), e.to_string().chars().count())
@@ -27,9 +27,28 @@ fn complexity(e: &Sym) -> (usize, usize) {
 
 /// Simplifies an expression.
 pub fn simplify(e: &Sym) -> Sym {
-    let r = simplify_rec(e, 0);
-    record("simplify", || (e.clone(), r.clone()));
-    r
+    super::steps::op(|| {
+        let (r, fired) = capture(|| simplify_rec(e, 0));
+        // One step for the whole rewrite, named after the identities used.
+        let mut rules: Vec<&str> = Vec::new();
+        for st in &fired {
+            let name = st.rule.as_str();
+            if !matches!(name, "cancel common factors" | "factor" | "expand")
+                && !rules.contains(&name)
+            {
+                rules.push(name);
+            }
+        }
+        match rules.as_slice() {
+            [one] => record(one, || (e.clone(), r.clone())),
+            [] => record("simplify", || (e.clone(), r.clone())),
+            many => {
+                let note = format!("using: {}", many.join(", "));
+                record_note("simplify", || (e.clone(), r.clone(), note));
+            }
+        }
+        r
+    })
 }
 
 fn simplify_rec(e: &Sym, depth: u32) -> Sym {

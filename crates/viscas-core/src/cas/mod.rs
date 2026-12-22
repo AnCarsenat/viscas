@@ -13,6 +13,7 @@ pub mod convert;
 pub mod diff;
 pub mod expr;
 pub mod integrate;
+pub(crate) mod latex;
 pub mod limit;
 pub mod linalg;
 pub mod mpoly;
@@ -31,7 +32,11 @@ mod calculus_tests;
 #[cfg(test)]
 mod extra_tests;
 #[cfg(test)]
+mod latex_tests;
+#[cfg(test)]
 mod solve_tests;
+#[cfg(test)]
+mod steps_tests;
 #[cfg(test)]
 mod tests;
 
@@ -47,5 +52,5 @@ pub use limit::{Dir, Lim, Point, limit};
 pub use poly::Poly;
 pub use series::series;
 pub use simplify::simplify;
-pub use steps::{Step, trace};
+pub use steps::{Derivation, Entry, Step, Term, trace};
 pub use sum::{product, summation};

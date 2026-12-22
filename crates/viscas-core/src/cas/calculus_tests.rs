@@ -287,6 +287,6 @@ fn calculus_steps() {
         "{st:?}"
     );
     let (_, st) = trace(|| limit(&p("sin(x)/x"), "x", &Point::Finite(Sym::zero()), Dir::Both));
-    assert!(st.iter().any(|s| s.rule == "series expansion"), "{st:?}");
+    assert!(st.iter().any(|s| s.rule == "L'Hôpital's rule"), "{st:?}");
     let _ = Lim::PosInf;
 }

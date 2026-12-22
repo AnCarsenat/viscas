@@ -312,4 +312,20 @@ mod tests {
         assert_eq!(clamp_span("aθ", Span::new(2, 9)), Some((1, 3)));
         assert_eq!(clamp_span("", Span::new(0, 0)), None);
     }
+
+    #[test]
+    fn cas_call_field_has_no_unknown_name() {
+        let mut e = viscas_engine::Engine::with_workers(1);
+        let f = e
+            .add_node(None, NodeContent::variable("F", "integrate(x e^x, x)"))
+            .unwrap();
+        e.update();
+        let errs = field_errors(e.scene(), f, SourceField::Main);
+        assert!(errs.is_empty(), "{errs:?}");
+        let g = e
+            .add_node(None, NodeContent::variable("G", "integrate(x e^x, x) + w"))
+            .unwrap();
+        e.update();
+        assert!(!field_errors(e.scene(), g, SourceField::Main).is_empty());
+    }
 }

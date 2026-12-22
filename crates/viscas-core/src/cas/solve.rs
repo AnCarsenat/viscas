@@ -32,7 +32,20 @@ use super::diff::diff;
 use super::expr::{Func, Node, Sym, work_prec};
 use super::poly::{Poly, is_poly_in, sym_coeffs};
 use super::simplify::simplify;
-use super::steps::record;
+use super::steps::{Term, attempt_if, quiet, record, record_note};
+
+thread_local! {
+    /// The unknown of the current `solve` (for step display).
+    static UNKNOWN: std::cell::RefCell<String> = std::cell::RefCell::new("x".to_string());
+}
+
+fn unknown() -> String {
+    UNKNOWN.with(|u| u.borrow().clone())
+}
+
+fn unknown_sym() -> Sym {
+    Sym::var(&unknown())
+}
 use crate::number::Number;
 use crate::syntax::CmpOp;
 
@@ -107,10 +120,21 @@ fn param_name(e: &Sym) -> String {
 /// Solves an equation (`lhs = rhs` or an expression `= 0`) or an
 /// inequality for `x`.
 pub fn solve(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
+    super::steps::op(|| solve_impl(eq, x, opts))
+}
+
+fn solve_impl(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
+    let saved = UNKNOWN.with(|u| u.replace(x.to_string()));
+    let r = solve_body(eq, x, opts);
+    UNKNOWN.with(|u| *u.borrow_mut() = saved);
+    r
+}
+
+fn solve_body(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
     if let Node::Rel(_, ops) = eq.node()
         && ops.iter().any(|o| *o != CmpOp::Eq)
     {
-        return solve_inequality(eq, x).map(|s| match s {
+        return solve_inequality_impl(eq, x).map(|s| match s {
             Some(v) => Solution::Intervals(v),
             None => Solution::All,
         });
@@ -139,16 +163,39 @@ pub fn solve(eq: &Sym, x: &str, opts: &SolveOptions) -> R<Solution> {
         param: param_name(&f),
     };
     let cands = solve_zero(&f, x, &ctx, 0)?;
+    let raw = cands.clone();
     let sols = finalize(&f, x, cands, &ctx, opts.domain);
-    record("check solutions", || {
-        (
-            Sym::eq(f.clone(), Sym::zero()),
-            Sym::rel(
-                vec![Sym::var(x), Sym::raw_add(sols.clone())],
-                vec![CmpOp::Eq],
-            ),
-        )
-    });
+    let dropped = raw.len() > sols.len();
+    let same = || {
+        let key = |v: &[Sym]| {
+            let mut t: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            t.sort();
+            t
+        };
+        key(&raw) == key(&sols)
+    };
+    if !dropped && same() {
+        return Ok(Solution::Values(sols));
+    }
+    record_note(
+        if dropped {
+            "check solutions"
+        } else {
+            "simplify"
+        },
+        || {
+            (
+                Term::solutions(x, &raw),
+                Term::solutions(x, &sols),
+                if dropped {
+                    "substitute back; candidates that do not satisfy the equation are dropped"
+                        .into()
+                } else {
+                    String::new()
+                },
+            )
+        },
+    );
     Ok(Solution::Values(sols))
 }
 
@@ -219,7 +266,9 @@ fn solve_abs_cases(f: &Sym, x: &str, opts: &SolveOptions) -> R<Option<Solution>>
         if !rest.is_empty() {
             return Ok(None);
         }
-        let Ok(sol) = solve(&Sym::eq(g, Sym::zero()), x, opts) else {
+        // The sign cases are summarized in one step below; their own
+        // steps (and those of failed cases) are not part of the trace.
+        let Ok(sol) = quiet(|| solve_impl(&Sym::eq(g, Sym::zero()), x, opts)) else {
             return Ok(None);
         };
         match sol {
@@ -244,15 +293,27 @@ fn solve_abs_cases(f: &Sym, x: &str, opts: &SolveOptions) -> R<Option<Solution>>
             Solution::Intervals(_) => return Ok(None),
         }
     }
-    record("cases of the absolute values", || {
-        (Sym::raw_add(ks.clone()), Sym::raw_add(kept.clone()))
-    });
+    let cases_note = || {
+        let cases: Vec<String> = args.iter().map(|u| format!("{u} ≥ 0 or {u} < 0")).collect();
+        format!(
+            "solve each sign case ({}) and keep the solutions inside their case",
+            cases.join("; ")
+        )
+    };
     if !identity {
         let ctx = Ctx {
             complex: false,
             param: param_name(f),
         };
-        return Ok(Some(Solution::Values(finalize(f, x, kept, &ctx, None))));
+        let sols = quiet(|| finalize(f, x, kept, &ctx, None));
+        record_note("cases of the absolute values", || {
+            (
+                Sym::eq(f.clone(), Sym::zero()),
+                Term::solutions(x, &sols),
+                cases_note(),
+            )
+        });
+        return Ok(Some(Solution::Values(sols)));
     }
     // Every point where f can change between 0 and nonzero: the case
     // solutions, the zeros of the abs arguments and of f's denominator.
@@ -276,12 +337,21 @@ fn solve_abs_cases(f: &Sym, x: &str, opts: &SolveOptions) -> R<Option<Solution>>
         pts.extend(cs);
     }
     let rel = Sym::eq(f.clone(), Sym::zero());
-    Ok(Some(
-        match chart(&rel, &[(f.clone(), CmpOp::Eq)], x, Some(&pts))? {
-            Some(v) => Solution::Intervals(v),
-            None => Solution::All,
-        },
-    ))
+    let r = quiet(|| chart(&rel, &[(f.clone(), CmpOp::Eq)], x, Some(&pts)))?;
+    record_note("cases of the absolute values", || {
+        (
+            rel.clone(),
+            match &r {
+                Some(v) => Term::Intervals(v.clone()),
+                None => Term::Text(format!("every real {x}")),
+            },
+            cases_note(),
+        )
+    });
+    Ok(Some(match r {
+        Some(v) => Solution::Intervals(v),
+        None => Solution::All,
+    }))
 }
 
 /// Filters (mode, domain, substitution check), deduplicates and sorts.
@@ -463,6 +533,14 @@ fn expand_family(c: &Sym, k: &str, lo: f64, hi: f64) -> Vec<Sym> {
 
 /// Candidates for `f = 0` (not yet checked).
 fn solve_zero(f: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Vec<Sym>> {
+    // Steps name the unknown being solved for.
+    let saved = UNKNOWN.with(|u| u.replace(x.to_string()));
+    let r = solve_zero_in(f, x, ctx, depth);
+    UNKNOWN.with(|u| *u.borrow_mut() = saved);
+    r
+}
+
+fn solve_zero_in(f: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Vec<Sym>> {
     if depth > MAX_DEPTH {
         return fail("equation too deeply nested to solve");
     }
@@ -499,7 +577,12 @@ fn solve_zero(f: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Vec<Sym>> {
         .filter(|p| p.has_var(x))
         .collect();
     if parts.len() >= 2 || (parts.len() == 1 && parts[0] != n) {
-        record("zero product rule", || (n.clone(), fz.clone()));
+        record("factor", || {
+            (
+                Sym::eq(n.clone(), Sym::zero()),
+                Sym::eq(fz.clone(), Sym::zero()),
+            )
+        });
         let mut out = Vec::new();
         for p in parts {
             out.extend(solve_zero(&p, x, ctx, depth + 1)?);
@@ -507,13 +590,18 @@ fn solve_zero(f: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Vec<Sym>> {
         return Ok(out);
     }
     let norm = split_exp(&n, x);
-    match isolate(&norm, &Sym::zero(), x, ctx, depth) {
+    // Each strategy is an attempt: an abandoned one leaves no steps.
+    match attempt_if(
+        || isolate(&norm, &Sym::zero(), x, ctx, depth),
+        Result::is_ok,
+    ) {
         Ok(v) => Ok(v),
         Err(e) => {
-            if let Some(v) = by_substitution(&norm, x, ctx, depth)? {
+            let found = |r: &R<Option<Vec<Sym>>>| matches!(r, Ok(Some(_)));
+            if let Some(v) = attempt_if(|| by_substitution(&norm, x, ctx, depth), found)? {
                 return Ok(v);
             }
-            if let Some(v) = by_raising(&n, x, ctx, depth)? {
+            if let Some(v) = attempt_if(|| by_raising(&n, x, ctx, depth), found)? {
                 return Ok(v);
             }
             Err(e)
@@ -536,18 +624,17 @@ fn poly_candidates(n: &Sym, c: &[Sym], x: &str, ctx: &Ctx) -> R<Vec<Sym>> {
         0 => Ok(Vec::new()),
         1 => {
             let r = -get(0) / get(1);
-            record("solve the linear equation", || (n.clone(), r.clone()));
+            record("solve the linear equation", || {
+                (
+                    Sym::eq(n.clone(), Sym::zero()),
+                    Term::solutions(x, std::slice::from_ref(&r)),
+                )
+            });
             Ok(vec![r])
         }
         2 => Ok(quadratic(&get(2), &get(1), &get(0))),
         4 if get(1).is_exact_zero() && get(3).is_exact_zero() => {
-            let mut out = Vec::new();
-            for y in quadratic(&get(4), &get(2), &get(0)) {
-                let r = y.sqrt();
-                out.push(-&r);
-                out.push(r);
-            }
-            Ok(out)
+            Ok(biquadratic(&get(4), &get(2), &get(0)))
         }
         _ => fail(format!(
             "cannot solve a degree {deg} polynomial with symbolic coefficients"
@@ -555,14 +642,52 @@ fn poly_candidates(n: &Sym, c: &[Sym], x: &str, ctx: &Ctx) -> R<Vec<Sym>> {
     }
 }
 
+/// `a x⁴ + b x² + c = 0`: substitute `y = x²`, solve the quadratic in
+/// `y`, then `x = ±√y`.
+fn biquadratic(a: &Sym, b: &Sym, c: &Sym) -> Vec<Sym> {
+    let x = unknown();
+    let y = if x == "y" { "t" } else { "y" };
+    let (xv, yv) = (Sym::var(&x), Sym::var(y));
+    record_note("substitute", || {
+        (
+            Sym::eq(a * xv.powi(4) + b * xv.powi(2) + c, Sym::zero()),
+            Sym::eq(a * yv.powi(2) + b * &yv + c, Sym::zero()),
+            format!("{y} = {x}^2"),
+        )
+    });
+    let saved = UNKNOWN.with(|u| u.replace(y.to_string()));
+    let ys = quadratic(a, b, c);
+    UNKNOWN.with(|u| *u.borrow_mut() = saved);
+    let mut out = Vec::new();
+    for v in &ys {
+        let r = v.sqrt();
+        out.push(-&r);
+        out.push(r);
+    }
+    record_note("back-substitute", || {
+        (
+            Term::solutions(y, &ys),
+            Term::solutions(&x, &out),
+            format!("{x} = ±√{y}"),
+        )
+    });
+    out
+}
+
 /// `a x² + b x + c = 0`.
 fn quadratic(a: &Sym, b: &Sym, c: &Sym) -> Vec<Sym> {
     let disc = expand(&(b.powi(2) - Sym::int(4) * a * c));
     let two_a = Sym::int(2) * a;
+    let xv = unknown_sym();
+    let lhs = || Sym::eq(a * xv.powi(2) + b * &xv + c, Sym::zero());
     if disc.is_exact_zero() {
         let r = -b / &two_a;
-        record("quadratic formula (double root)", || {
-            (a * Sym::var("x").powi(2) + b * Sym::var("x") + c, r.clone())
+        record_note("quadratic formula (double root)", || {
+            (
+                lhs(),
+                Term::solutions(&unknown(), std::slice::from_ref(&r)),
+                "Δ = b² − 4ac = 0: x = −b/(2a)".to_string(),
+            )
         });
         return vec![r];
     }
@@ -579,10 +704,11 @@ fn quadratic(a: &Sym, b: &Sym, c: &Sym) -> Vec<Sym> {
     } else {
         (-b + &s) / &two_a
     };
-    record("quadratic formula", || {
+    record_note("quadratic formula", || {
         (
-            Sym::rel(vec![Sym::var("Δ"), disc.clone()], vec![CmpOp::Eq]),
-            Sym::raw_add(vec![r1.clone(), r2.clone()]),
+            lhs(),
+            Term::solutions(&unknown(), &[r1.clone(), r2.clone()]),
+            format!("Δ = b² − 4ac = {disc}; x = (−b ± √Δ)/(2a)"),
         )
     });
     vec![r1, r2]
@@ -597,26 +723,29 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
         return out;
     }
     let (_, facs) = p.factor_checked();
-    if facs.len() > 1 || facs.first().is_some_and(|f| f.1 > 1) {
-        record("factor", || {
-            let x = Sym::var("x");
-            (
-                p.to_sym(&x),
-                Sym::raw_mul(
-                    facs.iter()
-                        .map(|(f, m, _)| {
-                            if *m == 1 {
-                                f.to_sym(&x)
-                            } else {
-                                Sym::raw_pow(f.to_sym(&x), Sym::int(*m as i64))
-                            }
-                        })
-                        .collect(),
-                ),
-            )
-        });
+    let x = unknown_sym();
+    let factored = facs.len() > 1 || facs.first().is_some_and(|f| f.1 > 1);
+    let product = || {
+        Sym::eq(
+            Sym::raw_mul(
+                facs.iter()
+                    .map(|(f, m, _)| {
+                        if *m == 1 {
+                            f.to_sym(&x)
+                        } else {
+                            Sym::raw_pow(f.to_sym(&x), Sym::int(*m as i64))
+                        }
+                    })
+                    .collect(),
+            ),
+            Sym::zero(),
+        )
+    };
+    if factored {
+        record("factor", || (Sym::eq(p.to_sym(&x), Sym::zero()), product()));
     }
-    for (f, m, proven) in facs {
+    let linear_only = facs.len() == 1 && facs[0].0.deg() == 1;
+    for (f, m, proven) in facs.iter().cloned() {
         // A factor whose factorization search was cut short by a budget
         // may still be reducible: numeric roots (≈) unless the degree-≤3
         // formulas apply (valid for any cubic).
@@ -628,6 +757,24 @@ pub fn poly_roots(p: &Poly, complex: bool) -> Vec<(Sym, usize)> {
         for r in roots {
             out.push((r, m));
         }
+    }
+    if factored {
+        record_note("zero product rule", || {
+            let roots: Vec<Sym> = out.iter().map(|(r, _)| r.clone()).collect();
+            (
+                product(),
+                Term::solutions(&unknown(), &roots),
+                "a·b = 0 ⇔ a = 0 or b = 0".to_string(),
+            )
+        });
+    } else if linear_only {
+        record("solve the linear equation", || {
+            let roots: Vec<Sym> = out.iter().map(|(r, _)| r.clone()).collect();
+            (
+                Sym::eq(p.to_sym(&x), Sym::zero()),
+                Term::solutions(&unknown(), &roots),
+            )
+        });
     }
     out
 }
@@ -642,15 +789,7 @@ fn irreducible_roots(f: &Poly, complex: bool) -> Vec<Sym> {
         1 => vec![rq(&(-&c[0] / &c[1]))],
         2 => quadratic(&rq(&c[2]), &rq(&c[1]), &rq(&c[0])),
         3 => cubic(&c[3], &c[2], &c[1], &c[0], complex),
-        4 if c[1].is_zero() && c[3].is_zero() => {
-            let mut out = Vec::new();
-            for y in quadratic(&rq(&c[4]), &rq(&c[2]), &rq(&c[0])) {
-                let r = y.sqrt();
-                out.push(-&r);
-                out.push(r);
-            }
-            out
-        }
+        4 if c[1].is_zero() && c[3].is_zero() => biquadratic(&rq(&c[4]), &rq(&c[2]), &rq(&c[0])),
         4 => quartic(f).unwrap_or_else(|| numeric_roots(f, complex)),
         n if c[1..n].iter().all(|a| a.is_zero()) => binomial_roots(f, complex),
         // Irreducible factors of degree ≥ 5 have no general formula in
@@ -680,7 +819,7 @@ fn quartic(f: &Poly) -> Option<Vec<Sym>> {
     let shift = rq(&(-&a / q(4)));
     let ys: Vec<Sym> = if qq.is_zero() {
         let mut out = Vec::new();
-        for y2 in quadratic(&Sym::one(), &rq(&p), &rq(&r)) {
+        for y2 in quiet(|| quadratic(&Sym::one(), &rq(&p), &rq(&r))) {
             let y = y2.sqrt();
             out.push(-&y);
             out.push(y);
@@ -694,7 +833,7 @@ fn quartic(f: &Poly) -> Option<Vec<Sym>> {
         let m = match res.rational_roots().into_iter().find(|m| m.is_positive()) {
             Some(m) => rq(&m),
             None => {
-                cubic(&coeffs[3], &coeffs[2], &coeffs[1], &coeffs[0], false)
+                quiet(|| cubic(&coeffs[3], &coeffs[2], &coeffs[1], &coeffs[0], false))
                     .into_iter()
                     .filter_map(|s| approx_f64(&s).map(|v| (v, s)))
                     .max_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(Ordering::Equal))
@@ -741,7 +880,7 @@ fn quartic(f: &Poly) -> Option<Vec<Sym>> {
         numeric.swap_remove(i);
     }
     record("Ferrari's method (quartic)", || {
-        (f.to_sym(&Sym::var("x")), Sym::raw_add(roots.clone()))
+        (poly_equation(f), Term::solutions(&unknown(), &roots))
     });
     Some(roots)
 }
@@ -773,7 +912,7 @@ fn binomial_roots(f: &Poly, complex: bool) -> Vec<Sym> {
         out.push(&rho * z);
     }
     record("roots of a binomial", || {
-        (f.to_sym(&Sym::var("x")), Sym::raw_add(out.clone()))
+        (poly_equation(f), Term::solutions(&unknown(), &out))
     });
     out
 }
@@ -781,16 +920,13 @@ fn binomial_roots(f: &Poly, complex: bool) -> Vec<Sym> {
 fn numeric_roots(f: &Poly, complex: bool) -> Vec<Sym> {
     let roots = f.numeric_roots();
     record("numeric roots (Aberth)", || {
-        (
-            f.to_sym(&Sym::var("x")),
-            Sym::raw_add(
-                roots
-                    .iter()
-                    .filter_map(|&(re, im)| Number::f64(re).ok().zip(Number::f64(im).ok()))
-                    .map(|(a, b)| Sym::num(Number::complex(a, b)))
-                    .collect(),
-            ),
-        )
+        let values: Vec<Sym> = roots
+            .iter()
+            .filter(|&&(_, im)| complex || im == 0.0)
+            .filter_map(|&(re, im)| Number::f64(re).ok().zip(Number::f64(im).ok()))
+            .map(|(a, b)| Sym::num(Number::complex(a, b)))
+            .collect();
+        (poly_equation(f), Term::solutions(&unknown(), &values))
     });
     roots
         .into_iter()
@@ -800,6 +936,20 @@ fn numeric_roots(f: &Poly, complex: bool) -> Vec<Sym> {
             Some(Sym::num(n))
         })
         .collect()
+}
+
+/// `f = 0` in the current unknown.
+fn poly_equation(f: &Poly) -> Sym {
+    Sym::eq(f.to_sym(&unknown_sym()), Sym::zero())
+}
+
+/// `a x³ + b x² + c x + d = 0` in the current unknown.
+fn cubic_equation(a: &BigRational, b: &BigRational, c: &BigRational, d: &BigRational) -> Sym {
+    let x = unknown_sym();
+    Sym::eq(
+        rq(a) * x.powi(3) + rq(b) * x.powi(2) + rq(c) * &x + rq(d),
+        Sym::zero(),
+    )
 }
 
 /// Roots of an irreducible cubic: Cardano (one real root) or the
@@ -827,7 +977,6 @@ fn cubic(
         let u = Sym::pow(&half_q + &sd, third.clone());
         let v = Sym::pow(&half_q - &sd, third);
         let real = &u + &v + &shift;
-        record("Cardano's formula", || (rq(&disc), real.clone()));
         let mut out = vec![real];
         if complex {
             let w = Sym::rat(-1, 2) + Sym::i() * Sym::int(3).sqrt() / Sym::int(2);
@@ -835,6 +984,16 @@ fn cubic(
             out.push(&w * &u + &wb * &v + &shift);
             out.push(&wb * &u + &w * &v + &shift);
         }
+        record_note("Cardano's formula", || {
+            (
+                cubic_equation(a, b, c, d),
+                Term::solutions(&unknown(), &out),
+                format!(
+                    "depressed cubic t^3 + pt + q, (q/2)^2 + (p/3)^3 = {} > 0",
+                    rq(&disc)
+                ),
+            )
+        });
         out
     } else {
         // Three real roots: 2√(−p/3)·cos(θ/3 − 2πk/3).
@@ -845,8 +1004,12 @@ fn cubic(
         let roots: Vec<Sym> = (0..3)
             .map(|k| &m * (&theta - Sym::rat(2 * k, 3) * Sym::pi()).apply(Func::Cos) + &shift)
             .collect();
-        record("trigonometric form of the cubic", || {
-            (rq(&disc), Sym::raw_add(roots.clone()))
+        record_note("trigonometric form of the cubic", || {
+            (
+                cubic_equation(a, b, c, d),
+                Term::solutions(&unknown(), &roots),
+                format!("(q/2)^2 + (p/3)^3 = {} ≤ 0: three real roots", rq(&disc)),
+            )
         });
         roots
     }
@@ -919,7 +1082,13 @@ fn by_substitution(n: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Option<Vec<Sym>
         if g.has_var(x) || !is_poly_in(&expand(&g), "_t") {
             continue;
         }
-        record("substitute t", || (n.clone(), g.clone()));
+        record_note("substitute", || {
+            (
+                Sym::eq(n.clone(), Sym::zero()),
+                Sym::eq(g.clone(), Sym::zero()),
+                format!("t = {k}"),
+            )
+        });
         let ts = solve_zero(&g, "_t", ctx, depth + 1)?;
         let mut out = Vec::new();
         for tv in ts {
@@ -1129,6 +1298,13 @@ fn isolate(lhs: &Sym, rhs: &Sym, x: &str, ctx: &Ctx, depth: u32) -> R<Vec<Sym>> 
 /// All roots of a polynomial in `x` with multiplicity (exact where
 /// possible). Complex roots are included when `complex`.
 pub fn roots(e: &Sym, x: &str, complex: bool) -> R<Vec<Sym>> {
+    let saved = UNKNOWN.with(|u| u.replace(x.to_string()));
+    let r = roots_in(e, x, complex);
+    UNKNOWN.with(|u| *u.borrow_mut() = saved);
+    r
+}
+
+fn roots_in(e: &Sym, x: &str, complex: bool) -> R<Vec<Sym>> {
     let (num, _) = numer_denom(e);
     // Factored input ((x − a)²(x + 1)): roots of each factor with the
     // factor's multiplicity.
@@ -1431,6 +1607,10 @@ fn domain_points(e: &Sym, x: &str, out: &mut Vec<Sym>) {
 /// Real solution set of a (chained) inequality in `x`: `None` means all
 /// reals.
 pub fn solve_inequality(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
+    super::steps::op(|| solve_inequality_impl(rel, x))
+}
+
+fn solve_inequality_impl(rel: &Sym, x: &str) -> R<Option<Vec<Sym>>> {
     let Node::Rel(items, ops) = rel.node() else {
         return fail("expected an inequality");
     };
@@ -1612,7 +1792,7 @@ fn chart(rel: &Sym, links: &[(Sym, CmpOp)], x: &str, given: Option<&[Sym]>) -> R
             (Some((a, o1)), Some((b, o2))) => Sym::rel(vec![a, xv.clone(), b], vec![o1, o2]),
         });
     }
-    record("sign chart", || (rel.clone(), Sym::raw_add(out.clone())));
+    record("sign chart", || (rel.clone(), Term::Intervals(out.clone())));
     Ok(Some(out))
 }
 
@@ -1708,9 +1888,13 @@ pub fn domain_holds_at(conds: &[Sym], x: &str, t: f64) -> bool {
 /// dropped, an identity becomes the domain itself, and inequalities are
 /// intersected with it. Conditions on other symbols are ignored.
 pub fn solve_in_domain(eq: &Sym, x: &str, opts: &SolveOptions, conds: &[Sym]) -> R<Solution> {
+    super::steps::op(|| solve_in_domain_impl(eq, x, opts, conds))
+}
+
+fn solve_in_domain_impl(eq: &Sym, x: &str, opts: &SolveOptions, conds: &[Sym]) -> R<Solution> {
     let links = domain_links(conds, x);
     if links.is_empty() {
-        return solve(eq, x, opts);
+        return solve_impl(eq, x, opts);
     }
     if let Node::Rel(items, ops) = eq.node()
         && ops.iter().any(|o| *o != CmpOp::Eq)
@@ -1722,17 +1906,25 @@ pub fn solve_in_domain(eq: &Sym, x: &str, opts: &SolveOptions, conds: &[Sym]) ->
             .collect();
         all.extend(links.iter().cloned());
         if let Ok(r) = sign_chart(eq, &all, x) {
-            record("restrict to the domain", || {
-                (eq.clone(), Sym::raw_add(conds.to_vec()))
+            record_note("restrict to the domain", || {
+                let conditions: Vec<String> = conds.iter().map(Sym::to_string).collect();
+                (
+                    eq.clone(),
+                    match &r {
+                        Some(v) => Term::Intervals(v.clone()),
+                        None => Term::Text(format!("every {x} in the domain")),
+                    },
+                    format!("domain: {}", conditions.join(", ")),
+                )
             });
             return Ok(match r {
                 Some(v) => Solution::Intervals(v),
                 None => Solution::All,
             });
         }
-        return solve(eq, x, opts);
+        return solve_impl(eq, x, opts);
     }
-    Ok(match solve(eq, x, opts)? {
+    Ok(match solve_impl(eq, x, opts)? {
         Solution::Values(v) => Solution::Values(
             v.into_iter()
                 .filter(|c| in_domain(&links, x, c, opts.complex))
@@ -1770,6 +1962,10 @@ pub const ASSUME: &str = "_assuming";
 /// (an empty list if there is none). Underdetermined linear systems give
 /// one parametric solution in terms of the free variables.
 pub fn solve_system(eqs: &[Sym], vars: &[String], opts: &SolveOptions) -> R<Vec<Assignment>> {
+    super::steps::op(|| solve_system_impl(eqs, vars, opts))
+}
+
+fn solve_system_impl(eqs: &[Sym], vars: &[String], opts: &SolveOptions) -> R<Vec<Assignment>> {
     let mut fs = Vec::with_capacity(eqs.len());
     for e in eqs {
         let f = as_zero_form(e)?;
@@ -1867,6 +2063,7 @@ fn linear_system(fs: &[Sym], vars: &[String]) -> R<Option<Vec<Assignment>>> {
         rows.push(row);
     }
     let n = vars.len();
+    let initial = super::steps::enabled().then(|| rows.clone());
     let mut pivots = Vec::new();
     let mut r = 0;
     for col in 0..n {
@@ -1894,12 +2091,24 @@ fn linear_system(fs: &[Sym], vars: &[String]) -> R<Option<Vec<Assignment>>> {
             break;
         }
     }
-    record("Gaussian elimination", || {
-        (
-            Sym::raw_add(fs.to_vec()),
-            Sym::raw_add(rows.iter().map(|row| Sym::raw_add(row.clone())).collect()),
-        )
-    });
+    if let Some(initial) = initial {
+        record_note("Gaussian elimination", || {
+            (
+                Term::Augmented {
+                    rows: initial,
+                    split: n,
+                },
+                Term::Augmented {
+                    rows: rows.clone(),
+                    split: n,
+                },
+                format!(
+                    "augmented matrix [A | b] in the unknowns {}",
+                    vars.join(", ")
+                ),
+            )
+        });
+    }
     // Inconsistent rows: 0 = c ≠ 0.
     for row in rows.iter().skip(r) {
         if is_nonzero(&row[n]) {
@@ -1936,8 +2145,22 @@ fn linear_system(fs: &[Sym], vars: &[String]) -> R<Option<Vec<Assignment>>> {
             }
         }
     }
+    if !assumptions.is_empty() {
+        record_note("side conditions", || {
+            let eqs: Vec<Sym> = sol
+                .iter()
+                .map(|(v, e)| Sym::eq(Sym::var(v), e.clone()))
+                .collect();
+            let mut with = eqs.clone();
+            with.extend(assumptions.iter().cloned());
+            (
+                Term::Equations(eqs),
+                Term::Equations(with),
+                "symbolic pivots were assumed nonzero".to_string(),
+            )
+        });
+    }
     for c in assumptions {
-        record("assume the pivot is nonzero", || (c.clone(), c.clone()));
         sol.push((ASSUME.to_string(), c));
     }
     Ok(Some(vec![sol]))
@@ -2007,10 +2230,16 @@ fn system_rec(fs: Vec<Sym>, vars: Vec<String>, ctx: &Ctx, depth: u32) -> R<Vec<A
             if res.is_exact_zero() {
                 continue;
             }
-            record("resultant", || {
+            record_note("resultant", || {
                 (
-                    Sym::raw_add(vec![eqs[0].clone(), eqs[1].clone()]),
-                    res.clone(),
+                    Term::Equations(vec![
+                        Sym::eq(eqs[0].clone(), Sym::zero()),
+                        Sym::eq(eqs[1].clone(), Sym::zero()),
+                    ]),
+                    Sym::eq(res.clone(), Sym::zero()),
+                    format!(
+                        "eliminate {v}: the resultant in {v} vanishes at every common solution"
+                    ),
                 )
             });
             let mut rest: Vec<Sym> = vec![res];
@@ -2024,15 +2253,25 @@ fn system_rec(fs: Vec<Sym>, vars: Vec<String>, ctx: &Ctx, depth: u32) -> R<Vec<A
                     e1 = e1.subs(w, val);
                 }
                 let e1 = expand(&e1);
-                let vals = if e1.has_var(v) {
-                    solve_zero(&e1, v, ctx, 0)?
+                let (orig, reduced) = if e1.has_var(v) {
+                    (&eqs[0], e1)
                 } else {
                     let mut e2 = eqs[1].clone();
                     for (w, val) in &s {
                         e2 = e2.subs(w, val);
                     }
-                    solve_zero(&expand(&e2), v, ctx, 0)?
+                    (&eqs[1], expand(&e2))
                 };
+                record_note("substitute", || {
+                    let given: Vec<String> =
+                        s.iter().map(|(w, val)| format!("{w} = {val}")).collect();
+                    (
+                        Sym::eq(orig.clone(), Sym::zero()),
+                        Sym::eq(reduced.clone(), Sym::zero()),
+                        given.join(", "),
+                    )
+                });
+                let vals = solve_zero(&reduced, v, ctx, 0)?;
                 for val in vals {
                     let mut full = s.clone();
                     full.push((v.clone(), val));
@@ -2057,13 +2296,26 @@ fn substitute_and_recurse(
     let others: Vec<String> = vars.iter().filter(|w| *w != v).cloned().collect();
     let mut out = Vec::new();
     for val in vals {
-        record("substitute", || (Sym::var(v), val.clone()));
         let rest: Vec<Sym> = eqs
             .iter()
             .enumerate()
             .filter(|(j, _)| *j != skip)
             .map(|(_, e)| e.subs(v, val))
             .collect();
+        record_note("substitute", || {
+            let zero = |e: &Sym| Sym::eq(e.clone(), Sym::zero());
+            let before: Vec<Sym> = eqs
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != skip)
+                .map(|(_, e)| zero(e))
+                .collect();
+            (
+                Term::Equations(before),
+                Term::Equations(rest.iter().map(zero).collect()),
+                format!("{v} = {val}"),
+            )
+        });
         for s in system_rec(rest, others.clone(), ctx, depth + 1)? {
             let mut value = val.clone();
             for (w, wv) in &s {

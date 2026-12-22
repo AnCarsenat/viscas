@@ -33,6 +33,9 @@ type Refresher = Rc<dyn Fn(&Engine)>;
 /// Field origin and per-node start values of a scrub interaction.
 type ScrubBase = (f64, Vec<(NodeId, f64)>);
 
+/// Delay before the Derivation panel re-evaluates a changed value.
+const DERIVATION_DELAY_MS: u64 = 150;
+
 struct Inner {
     ctx: AppCtx,
     root: gtk::Box,
@@ -238,6 +241,7 @@ impl Inspector {
                     content.push(self.export_panel(id));
                 }
                 KindTag::Viewport => content.push(self.viewport_panel(id)),
+                KindTag::Variable => content.push(self.derivation_panel(id)),
                 _ => {}
             }
         }
@@ -1522,6 +1526,65 @@ impl Inspector {
         });
         row.append(&copy);
         panel.append(&row);
+        panel
+    }
+
+    /// "Derivation": the step-by-step derivation of a value computed by a
+    /// CAS call (`F := integrate(x e^x, x)`); hidden for other values.
+    fn derivation_panel(&self, id: NodeId) -> Panel {
+        let panel = Panel::new("Derivation", true);
+        let slot = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .build();
+        panel.append(&slot);
+        let shown: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+        let pending: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
+        let widget = panel.widget().clone();
+        widget.set_visible(false);
+        let ctx = self.inner.ctx.clone();
+        self.add_refresher(move |e| {
+            let rev = e.evaluator().revision(id);
+            if shown.get() == Some(rev) {
+                return;
+            }
+            shown.set(Some(rev));
+            // Debounced (typing in the field re-evaluates on every key)
+            // and dropped when the panel goes away or the value changes
+            // again before it runs.
+            if let Some(old) = pending.borrow_mut().take() {
+                old.remove();
+            }
+            let (slot_w, widget_w) = (slot.downgrade(), widget.downgrade());
+            let (ctx, shown, pending_c) = (ctx.clone(), shown.clone(), pending.clone());
+            let source = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(DERIVATION_DELAY_MS),
+                move || {
+                    pending_c.borrow_mut().take();
+                    let (Some(slot), Some(widget)) = (slot_w.upgrade(), widget_w.upgrade()) else {
+                        return;
+                    };
+                    let d = ctx
+                        .engine()
+                        .with(|e| (e.evaluator().revision(id) == rev).then(|| e.node_steps(id)));
+                    let Some(d) = d else {
+                        // Changed meanwhile: the next refresh schedules again.
+                        shown.set(None);
+                        return;
+                    };
+                    while let Some(c) = slot.first_child() {
+                        slot.remove(&c);
+                    }
+                    match d {
+                        Some(d) => {
+                            slot.append(&crate::widgets::derivation::view(&d));
+                            widget.set_visible(true);
+                        }
+                        None => widget.set_visible(false),
+                    }
+                },
+            );
+            *pending.borrow_mut() = Some(source);
+        });
         panel
     }
 

@@ -91,6 +91,7 @@ impl Engine {
         }
         let (tokens, _) = lex(line);
         let cands = candidate_names(self);
+        let in_cas = symbolic_arguments(&tokens);
         for (k, t) in tokens.iter().enumerate() {
             let TokenKind::Ident(name) = &t.kind else {
                 continue;
@@ -122,6 +123,10 @@ impl Engine {
                     severity: Severity::Error,
                     suggestions: suggest(name, &cands),
                 });
+            } else if in_cas[k] {
+                // Unknown names in CAS arguments are symbols
+                // (`integrate(x e^x, x)`), as for the evaluator.
+                continue;
             } else if name.chars().count() >= 3 {
                 let suggestions = suggest(name, &cands);
                 if !suggestions.is_empty() {
@@ -139,6 +144,37 @@ impl Engine {
         out.sort_by_key(|d| (d.span.start, d.span.end));
         out
     }
+}
+
+/// For each token, whether it lies inside the parentheses of a CAS call
+/// (a builtin whose arguments are evaluated symbolically).
+fn symbolic_arguments(tokens: &[viscas_core::syntax::Token]) -> Vec<bool> {
+    let mut out = vec![false; tokens.len()];
+    // One entry per open parenthesis: does it open a CAS call?
+    let mut stack: Vec<bool> = Vec::new();
+    for (k, t) in tokens.iter().enumerate() {
+        out[k] = stack.iter().any(|&cas| cas);
+        match &t.kind {
+            TokenKind::LParen => {
+                let cas = k
+                    .checked_sub(1)
+                    .and_then(|p| match &tokens[p].kind {
+                        TokenKind::Ident(n) => Some(n),
+                        _ => None,
+                    })
+                    .is_some_and(|n| {
+                        let canon = canonical_name(n);
+                        BUILTINS.iter().any(|b| b.symbolic && b.name == canon)
+                    });
+                stack.push(cas);
+            }
+            TokenKind::RParen => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn overlaps(a: Span, b: Span) -> bool {

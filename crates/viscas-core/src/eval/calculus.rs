@@ -90,7 +90,6 @@ impl Evaluator<'_> {
         let Ok(d) = diff_n(&s, var, order) else {
             return Ok(None);
         };
-        crate::cas::steps::record("derivative", || (s.clone(), d.clone()));
         match self.lookup_known(var, span)? {
             None => self.sym_result(d, false, span).map(Some),
             Some(at) => {

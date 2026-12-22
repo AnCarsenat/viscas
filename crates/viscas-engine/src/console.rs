@@ -16,9 +16,10 @@
 //!   are evaluated ([`AutoAdd`]): things that draw (relations, points)
 //!   and/or new definitions.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 
+use viscas_core::cas::{Derivation, Step, Term, trace};
 use viscas_core::eval::{
     AngleUnit, BUILTINS, ErrorKind, EvalError, Outcome, Session, StatementKind, Value,
     canonical_name, format_value,
@@ -68,7 +69,36 @@ pub struct ConsoleItem {
     /// Decimal text (empty when not applicable).
     pub approx: String,
     pub kind: ItemKind,
+    /// The step-by-step derivation of a CAS result, if it has one
+    /// ([`Engine::console_steps`]).
+    pub steps: Option<StepsId>,
 }
+
+/// Identifies a console result's derivation.
+pub type StepsId = u64;
+
+/// Next [`StepsId`] (process-wide).
+static NEXT_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A console result's raw trace, turned into a [`Derivation`] on first
+/// use (cleaning and formatting cost nothing until steps are shown).
+#[derive(Debug)]
+struct KeptSteps {
+    raw: std::cell::RefCell<Option<(Vec<Step>, Option<Term>)>>,
+    built: std::cell::OnceCell<Derivation>,
+}
+
+impl KeptSteps {
+    fn get(&self) -> &Derivation {
+        self.built.get_or_init(|| {
+            let (raw, result) = self.raw.borrow_mut().take().unwrap_or_default();
+            Derivation::build(raw, result, viscas_core::cas::steps::DEFAULT_CAP)
+        })
+    }
+}
+
+/// How many console derivations are kept (the most recent ones).
+pub const STEPS_KEPT: usize = 64;
 
 impl ConsoleItem {
     fn info(text: impl Into<String>) -> ConsoleItem {
@@ -76,6 +106,7 @@ impl ConsoleItem {
             exact: text.into(),
             approx: String::new(),
             kind: ItemKind::Info,
+            steps: None,
         }
     }
 
@@ -144,9 +175,31 @@ pub(crate) struct ConsoleState {
     last: Option<String>,
     /// The plan of the last automatic add ([`Engine::take_added_plan`]).
     added_plan: Option<Vec<NodeContent>>,
+    /// Derivations of recent results, oldest first.
+    derivations: VecDeque<(StepsId, KeptSteps)>,
+    /// [`Engine::node_steps`] cache: node → (value revision, derivation).
+    node_steps: std::cell::RefCell<HashMap<NodeId, (u64, Option<Derivation>)>>,
 }
 
 impl ConsoleState {
+    /// Keeps `d` (dropping the oldest beyond [`STEPS_KEPT`]); its id.
+    fn keep_steps(&mut self, raw: Vec<Step>, result: Option<Term>) -> StepsId {
+        // Unique across engines (documents), so a UI keying state by id
+        // never confuses two documents' derivations.
+        let id = NEXT_STEPS.fetch_add(1, Ordering::Relaxed);
+        self.derivations.push_back((
+            id,
+            KeptSteps {
+                raw: std::cell::RefCell::new(Some((raw, result))),
+                built: std::cell::OnceCell::new(),
+            },
+        ));
+        while self.derivations.len() > STEPS_KEPT {
+            self.derivations.pop_front();
+        }
+        id
+    }
+
     /// Console definitions, including `ans`/`ans2` (completion, preview).
     pub(crate) fn defs(&self) -> &BTreeMap<String, Value> {
         &self.defs
@@ -298,6 +351,66 @@ impl Engine {
         }
     }
 
+    /// The derivation of a console result ([`ConsoleItem::steps`]);
+    /// `None` once it is older than the last [`STEPS_KEPT`].
+    /// Built on first access (an empty derivation if every recorded step
+    /// turned out to be a no-op).
+    pub fn console_steps(&self, id: StepsId) -> Option<&Derivation> {
+        self.console
+            .derivations
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, d)| d.get())
+    }
+
+    /// Whether the derivation of a console result is still kept, without
+    /// building it.
+    pub fn has_console_steps(&self, id: StepsId) -> bool {
+        self.console.derivations.iter().any(|(i, _)| *i == id)
+    }
+
+    /// The derivation of a node's value when it comes from a CAS call
+    /// (`F := integrate(x e^x, x)`): the node's expression is evaluated
+    /// again with step recording, in the scene's definitions. Cached per
+    /// value revision. `None` for nodes without steps.
+    pub fn node_steps(&self, id: NodeId) -> Option<Derivation> {
+        let rev = self.evaluator().revision(id);
+        if let Some((r, d)) = self.console.node_steps.borrow().get(&id)
+            && *r == rev
+        {
+            return d.clone();
+        }
+        let d = self.compute_node_steps(id);
+        let mut cache = self.console.node_steps.borrow_mut();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(id, (rev, d.clone()));
+        d
+    }
+
+    fn compute_node_steps(&self, id: NodeId) -> Option<Derivation> {
+        let expr = match &self.scene().get(id)?.kind {
+            NodeKind::Variable { expr } => expr.clone(),
+            _ => return None,
+        };
+        if !has_cas_call(&expr) {
+            return None;
+        }
+        if !matches!(self.scene().status(id), viscas_scene::Status::Ok) {
+            return None;
+        }
+        let settings = *self.settings();
+        let mut session = Session::new();
+        session.env = self.evaluator().live_env();
+        session.opts = self.evaluator().eval_options();
+        session.parse = line_parse_options(&expr, &settings);
+        let (r, steps) = trace(|| session.eval(&expr));
+        let v = r.ok()?;
+        let d = Derivation::build(steps, result_term(&v), viscas_core::cas::steps::DEFAULT_CAP);
+        (!d.is_empty()).then_some(d)
+    }
+
     /// Forgets the last input, so `:add` has nothing to add (a UI added
     /// it from a [`Engine::pin_plan`] snapshot already).
     pub fn forget_console_last(&mut self) {
@@ -322,6 +435,7 @@ impl Engine {
                     exact,
                     approx,
                     kind: ItemKind::Added { node },
+                    steps: None,
                 }
             })
             .collect()
@@ -352,7 +466,7 @@ impl Engine {
         session.env = env;
         session.opts = opts;
         session.parse = popts;
-        let result = session.run(text);
+        let (result, steps) = trace(|| session.run(text));
         let globals: Vec<(String, Value)> = session
             .env
             .names()
@@ -361,15 +475,20 @@ impl Engine {
         self.console.defs.extend(globals);
         match result {
             Ok(outcomes) => {
+                let mut last_value: Option<Value> = None;
                 for o in outcomes {
                     let item = match o {
                         Outcome::Value(v) => {
                             self.set_ans(&v);
-                            value_item(&v, &settings, ItemKind::Value)
+                            let item = value_item(&v, &settings, ItemKind::Value);
+                            last_value = Some(v);
+                            item
                         }
                         Outcome::Defined { name, value } => {
                             self.console.sources.insert(name.clone(), text.to_string());
-                            value_item(&value, &settings, ItemKind::Definition { name })
+                            let item = value_item(&value, &settings, ItemKind::Definition { name });
+                            last_value = Some(value);
+                            item
                         }
                         Outcome::Relation(info) => ConsoleItem {
                             exact: String::new(),
@@ -377,9 +496,17 @@ impl Engine {
                             kind: ItemKind::Relation {
                                 kind: relation_label(&info.kind).to_string(),
                             },
+                            steps: None,
                         },
                     };
                     out.results.push(item);
+                }
+                if !steps.is_empty()
+                    && let Some(item) = out.results.last_mut()
+                    && matches!(item.kind, ItemKind::Value | ItemKind::Definition { .. })
+                {
+                    let result = last_value.as_ref().and_then(result_term);
+                    item.steps = Some(self.console.keep_steps(steps, result));
                 }
                 true
             }
@@ -463,6 +590,7 @@ impl Engine {
                 node: id,
                 name: name.to_string(),
             },
+            steps: None,
         });
         true
     }
@@ -831,6 +959,7 @@ impl Engine {
                 exact,
                 approx,
                 kind: ItemKind::Variable { name, scene: true },
+                steps: None,
             });
         }
         for name in self.console_names() {
@@ -861,6 +990,7 @@ fn value_item(v: &Value, s: &crate::EngineSettings, kind: ItemKind) -> ConsoleIt
         exact: format_value(v, &s.exact_format()),
         approx: format_value(v, &s.approx_format()),
         kind,
+        steps: None,
     }
 }
 
@@ -877,4 +1007,28 @@ fn relation_label(k: &StatementKind) -> &'static str {
         StatementKind::Parametric { .. } => "parametric",
         _ => "relation",
     }
+}
+
+/// The result a derivation should end at: a scalar value (number or
+/// symbolic expression); `None` for lists, matrices and the like.
+fn result_term(v: &Value) -> Option<Term> {
+    v.as_sym().map(Term::Expr)
+}
+
+/// Whether `text` calls a CAS function (`integrate(…)`, `solve(…)`) or
+/// uses the calculus notation (`d/dx`, `∫`): only then can its value have
+/// a derivation.
+fn has_cas_call(text: &str) -> bool {
+    use viscas_core::syntax::TokenKind;
+    if text.contains('∫') || text.contains("d/d") {
+        return true;
+    }
+    let (tokens, _) = viscas_core::syntax::lexer::lex(text);
+    tokens.windows(2).any(|w| match (&w[0].kind, &w[1].kind) {
+        (TokenKind::Ident(n), TokenKind::LParen) => {
+            let canon = canonical_name(n);
+            BUILTINS.iter().any(|b| b.symbolic && b.name == canon)
+        }
+        _ => false,
+    })
 }

@@ -118,5 +118,5 @@ fn eigen_surd_check() {
 #[test]
 fn steps_for_matrices() {
     let v = ev("steps(rref([[1, 2], [3, 4]]))");
-    assert!(v.contains("row reduction"), "{v}");
+    assert!(v.contains("eliminate in column 1"), "{v}");
 }

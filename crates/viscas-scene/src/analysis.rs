@@ -69,6 +69,10 @@ pub struct Reference {
     /// deduplicated). Rewriting the occurrence to one of these would be
     /// captured.
     pub scope: Vec<String>,
+    /// Inside the arguments of a CAS call (`integrate(x e^x, x)`): the
+    /// evaluator reads an unknown name there as a symbol, so it is not an
+    /// error.
+    pub symbolic: bool,
 }
 
 /// Everything derived from a node's content without looking at other
@@ -279,6 +283,18 @@ fn fn_name_span(text: &str, start: usize, name: &str) -> Option<Span> {
         .then(|| Span::new(offset, offset + name.len()))
 }
 
+/// Whether `callee` names a CAS builtin, whose arguments the evaluator
+/// evaluates symbolically (unknown names become symbols).
+pub fn is_symbolic_call(callee: &Expr) -> bool {
+    let ExprKind::Ident(name) = &*callee.kind else {
+        return false;
+    };
+    let canon = viscas_core::eval::canonical_name(name);
+    viscas_core::eval::BUILTINS
+        .iter()
+        .any(|b| b.symbolic && b.name == canon)
+}
+
 struct Binder {
     name: String,
     /// Defined by the node itself (regression parameter, script `fn`).
@@ -294,6 +310,8 @@ struct Walker<'a> {
     defined_uses: Vec<Reference>,
     script: bool,
     theta_seen: bool,
+    /// Depth of enclosing CAS-call arguments.
+    symbolic: u32,
 }
 
 impl<'a> Walker<'a> {
@@ -307,6 +325,7 @@ impl<'a> Walker<'a> {
             defined_uses: Vec::new(),
             script: false,
             theta_seen: false,
+            symbolic: 0,
         }
     }
 
@@ -354,6 +373,7 @@ impl<'a> Walker<'a> {
             span,
             split,
             scope: self.scope_names(),
+            symbolic: self.symbolic > 0,
         }
     }
 
@@ -428,7 +448,10 @@ impl<'a> Walker<'a> {
             }
             ExprKind::Call { callee, args } => {
                 self.expr(callee);
+                let cas = is_symbolic_call(callee);
+                self.symbolic += u32::from(cas);
                 self.exprs(args);
+                self.symbolic -= u32::from(cas);
             }
             ExprKind::Index { expr, indices } => {
                 self.expr(expr);

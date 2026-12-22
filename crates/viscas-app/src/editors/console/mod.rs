@@ -15,6 +15,10 @@
 //! (persisted) history, Ctrl+L clears the transcript, Escape clears the input. Space always types: the
 //! window's Space-for-palette key ignores focused text views.
 //!
+//! CAS results carry a step-by-step derivation: an "N steps ▸"
+//! disclosure under the result expands it ([`crate::widgets::derivation`]);
+//! Ctrl+Shift+D (`console.toggle-steps`) toggles the hovered or newest one.
+//!
 //! Completion, signature help, diagnostics, auto-pairing and the inline
 //! value preview come from [`crate::intellisense::Assist`].
 //!
@@ -32,7 +36,7 @@ use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use viscas_engine::{AutoAdd, ConsoleError, ConsoleItem, ConsoleOutput, ItemKind};
+use viscas_engine::{AutoAdd, ConsoleError, ConsoleItem, ConsoleOutput, ItemKind, StepsId};
 use viscas_scene::{NodeContent, NodeId};
 
 use crate::ctx::AppCtx;
@@ -69,6 +73,9 @@ thread_local! {
     /// The one console session of the app: every Console editor (in any
     /// workspace or area) shows this transcript.
     static SESSION: RefCell<Session> = RefCell::new(Session::default());
+    /// Derivations shown expanded ("N steps ▸"), shared by every console
+    /// editor and kept across re-renders.
+    static EXPANDED: RefCell<std::collections::HashSet<StepsId>> = RefCell::default();
 }
 
 /// Transcript records shared by every console editor.
@@ -132,6 +139,10 @@ struct Inner {
     stick: Cell<bool>,
     /// Error color the transcript was rendered with.
     error_color: RefCell<String>,
+    /// The disclosure button of each derivation on screen.
+    step_toggles: RefCell<std::collections::HashMap<StepsId, glib::WeakRef<gtk::ToggleButton>>>,
+    /// The entry under the pointer (Ctrl+Shift+D acts on it).
+    hovered_entry: Cell<Option<u64>>,
     subs: RefCell<Vec<Subscription>>,
 }
 
@@ -250,6 +261,8 @@ impl Console {
                 setting_text: Cell::new(false),
                 stick: Cell::new(false),
                 error_color: RefCell::new(error_color(ctx)),
+                step_toggles: RefCell::default(),
+                hovered_entry: Cell::new(None),
                 subs: RefCell::default(),
                 titles: RefCell::default(),
             }),
@@ -408,6 +421,130 @@ impl Console {
         self.inner.entries.borrow().iter().rev().find_map(f)
     }
 
+    /// Expands or collapses the derivation of the hovered entry, else of
+    /// the newest entry that has one (Ctrl+Shift+D).
+    fn toggle_steps(&self) {
+        let entries: Vec<(u64, Option<StepsId>)> = self
+            .inner
+            .entries
+            .borrow()
+            .iter()
+            .map(|e| (e.id, e.output.results.iter().rev().find_map(|i| i.steps)))
+            .collect();
+        let target =
+            crate::widgets::derivation::toggle_target(&entries, self.inner.hovered_entry.get());
+        let button = target.and_then(|sid| {
+            self.inner
+                .step_toggles
+                .borrow()
+                .get(&sid)
+                .and_then(glib::WeakRef::upgrade)
+        });
+        match button {
+            Some(b) => {
+                b.set_active(!b.is_active());
+                if b.is_active() {
+                    self.scroll_entry_into_view(&b);
+                }
+            }
+            None => self.inner.root.error_bell(),
+        }
+    }
+
+    /// Scrolls so the expanded derivation under `w` is visible.
+    fn scroll_entry_into_view(&self, w: &impl IsA<gtk::Widget>) {
+        let w = w.clone().upcast::<gtk::Widget>();
+        let weak = self.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(220), move || {
+            let Some(c) = Console::from_weak(&weak) else {
+                return;
+            };
+            let Some(p) =
+                w.compute_point(&c.inner.transcript, &gtk::graphene::Point::new(0.0, 0.0))
+            else {
+                return;
+            };
+            let adj = c.inner.scroller.vadjustment();
+            let y = f64::from(p.y());
+            if y > adj.value() + adj.page_size() * 0.5 {
+                adj.set_value((y - 24.0).min(adj.upper() - adj.page_size()));
+            }
+        });
+    }
+
+    /// The "N steps ▸" disclosure line and the derivation it reveals,
+    /// shown under a result row.
+    fn steps_disclosure(&self, sid: StepsId) -> Option<(gtk::Box, gtk::Revealer)> {
+        use crate::widgets::derivation::{disclosure_label, view};
+        let ctx = self.inner.ctx.clone();
+        if !ctx.engine().with(|e| e.has_console_steps(sid)) {
+            return None;
+        }
+        // The derivation is built (cleaned, formatted) only when shown.
+        let shown = move |revealer: &gtk::Revealer| -> Option<String> {
+            let d = ctx.engine().with(|e| e.console_steps(sid).cloned())?;
+            if revealer.child().is_none() {
+                let child: gtk::Widget = if d.is_empty() {
+                    gtk::Label::builder()
+                        .label("no steps to show")
+                        .xalign(0.0)
+                        .css_classes(["steps-note"])
+                        .build()
+                        .upcast()
+                } else {
+                    view(&d).upcast()
+                };
+                revealer.set_child(Some(&child));
+            }
+            Some(disclosure_label(Some(&d), true))
+        };
+        let expanded = EXPANDED.with_borrow(|set| set.contains(&sid));
+        let toggle = gtk::ToggleButton::builder()
+            .label(disclosure_label(None, false))
+            .active(expanded)
+            .halign(gtk::Align::Start)
+            .tooltip_text("Show the step-by-step derivation (Ctrl+Shift+D)")
+            .css_classes(["steps-toggle"])
+            .build();
+        let revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(120)
+            .reveal_child(expanded)
+            .build();
+        if expanded && let Some(label) = shown(&revealer) {
+            toggle.set_label(&label);
+        }
+        toggle.connect_toggled(glib::clone!(
+            #[weak]
+            revealer,
+            move |t| {
+                let on = t.is_active();
+                let label = if on {
+                    shown(&revealer).unwrap_or_else(|| disclosure_label(None, true))
+                } else {
+                    disclosure_label(None, false)
+                };
+                t.set_label(&label);
+                revealer.set_reveal_child(on);
+                EXPANDED.with_borrow_mut(|set| {
+                    if on {
+                        set.insert(sid);
+                    } else {
+                        set.remove(&sid);
+                    }
+                });
+            }
+        ));
+        let line = gtk::Box::builder().margin_start(30).build();
+        line.append(&toggle);
+        let mut toggles = self.inner.step_toggles.borrow_mut();
+        if toggles.len() > 128 {
+            toggles.retain(|_, w| w.upgrade().is_some());
+        }
+        toggles.insert(sid, toggle.downgrade());
+        Some((line, revealer))
+    }
+
     fn copy_last_result(&self) {
         let text = self.last_entry(|e| {
             e.output
@@ -451,6 +588,7 @@ impl Console {
                     exact: "console definitions and `ans` forgotten".into(),
                     approx: String::new(),
                     kind: ItemKind::Info,
+                    steps: None,
                 }],
                 ..ConsoleOutput::default()
             },
@@ -619,6 +757,10 @@ impl Console {
             }
             Some("console.clear") => {
                 self.clear_transcript();
+                return stop;
+            }
+            Some("console.toggle-steps") => {
+                self.toggle_steps();
                 return stop;
             }
             _ => {}
@@ -1067,6 +1209,7 @@ impl Console {
                 actions.set_opacity(1.0);
                 actions.set_can_target(true);
                 if let Some(c) = Console::from_weak(&weak) {
+                    c.inner.hovered_entry.set(Some(id));
                     let node = c.entry_node(id);
                     c.inner.ctx.selection().set_hovered(node);
                 }
@@ -1083,6 +1226,9 @@ impl Console {
                 actions.set_opacity(0.0);
                 actions.set_can_target(false);
                 if let Some(c) = Console::from_weak(&weak) {
+                    if c.inner.hovered_entry.get() == Some(id) {
+                        c.inner.hovered_entry.set(None);
+                    }
                     let sel = c.inner.ctx.selection();
                     let node = c.entry_node(id);
                     if node.is_some() && sel.hovered() == node {
@@ -1219,7 +1365,18 @@ impl Console {
                     .build(),
             );
         }
-        row.upcast()
+        let Some((line, revealer)) = item.steps.and_then(|sid| self.steps_disclosure(sid)) else {
+            return row.upcast();
+        };
+        let wrap = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        wrap.append(&row);
+        wrap.append(&line);
+        revealer.set_margin_start(30);
+        wrap.append(&revealer);
+        wrap.upcast()
     }
 
     /// Color swatch, a link selecting `node` and its value ("= 3").
@@ -1628,6 +1785,7 @@ mod tests {
                 exact: "1".into(),
                 approx: "1".into(),
                 kind,
+                steps: None,
             }],
             ..ConsoleOutput::default()
         }
