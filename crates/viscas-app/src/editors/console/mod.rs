@@ -32,7 +32,7 @@ use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use viscas_engine::{AutoAdd, ConsoleError, ConsoleItem, ConsoleOutput, ItemKind};
+use viscas_engine::{AutoAdd, ConsoleError, ConsoleItem, ConsoleOutput, ItemKind, StepsId};
 use viscas_scene::{NodeContent, NodeId};
 
 use crate::ctx::AppCtx;
@@ -132,6 +132,12 @@ struct Inner {
     stick: Cell<bool>,
     /// Error color the transcript was rendered with.
     error_color: RefCell<String>,
+    /// Derivations shown expanded ("Steps ▸"), kept across re-renders.
+    expanded: RefCell<std::collections::HashSet<StepsId>>,
+    /// The disclosure button of each derivation on screen.
+    step_toggles: RefCell<std::collections::HashMap<StepsId, glib::WeakRef<gtk::ToggleButton>>>,
+    /// The entry under the pointer (Ctrl+Shift+S acts on it).
+    hovered_entry: Cell<Option<u64>>,
     subs: RefCell<Vec<Subscription>>,
 }
 
@@ -250,6 +256,9 @@ impl Console {
                 setting_text: Cell::new(false),
                 stick: Cell::new(false),
                 error_color: RefCell::new(error_color(ctx)),
+                expanded: RefCell::default(),
+                step_toggles: RefCell::default(),
+                hovered_entry: Cell::new(None),
                 subs: RefCell::default(),
                 titles: RefCell::default(),
             }),
@@ -406,6 +415,110 @@ impl Console {
     /// The newest entry matching `f`.
     fn last_entry<R>(&self, f: impl Fn(&Entry) -> Option<R>) -> Option<R> {
         self.inner.entries.borrow().iter().rev().find_map(f)
+    }
+
+    /// Expands or collapses the derivation of the hovered entry, else of
+    /// the newest entry that has one (Ctrl+Shift+S).
+    fn toggle_steps(&self) {
+        let entries: Vec<(u64, Option<StepsId>)> = self
+            .inner
+            .entries
+            .borrow()
+            .iter()
+            .map(|e| (e.id, e.output.results.iter().rev().find_map(|i| i.steps)))
+            .collect();
+        let target =
+            crate::widgets::derivation::toggle_target(&entries, self.inner.hovered_entry.get());
+        let button = target.and_then(|sid| {
+            self.inner
+                .step_toggles
+                .borrow()
+                .get(&sid)
+                .and_then(glib::WeakRef::upgrade)
+        });
+        match button {
+            Some(b) => {
+                b.set_active(!b.is_active());
+                if b.is_active() {
+                    self.scroll_entry_into_view(&b);
+                }
+            }
+            None => self.inner.root.error_bell(),
+        }
+    }
+
+    /// Scrolls so the expanded derivation under `w` is visible.
+    fn scroll_entry_into_view(&self, w: &impl IsA<gtk::Widget>) {
+        let w = w.clone().upcast::<gtk::Widget>();
+        let weak = self.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(220), move || {
+            let Some(c) = Console::from_weak(&weak) else {
+                return;
+            };
+            let Some(p) =
+                w.compute_point(&c.inner.transcript, &gtk::graphene::Point::new(0.0, 0.0))
+            else {
+                return;
+            };
+            let adj = c.inner.scroller.vadjustment();
+            let y = f64::from(p.y());
+            if y > adj.value() + adj.page_size() * 0.5 {
+                adj.set_value((y - 24.0).min(adj.upper() - adj.page_size()));
+            }
+        });
+    }
+
+    /// The "Steps ▸" disclosure and the derivation under a result row.
+    fn steps_disclosure(&self, sid: StepsId, row: &gtk::Box) -> Option<gtk::Revealer> {
+        let d = self
+            .inner
+            .ctx
+            .engine()
+            .with(|e| e.console_steps(sid).cloned())?;
+        let expanded = self.inner.expanded.borrow().contains(&sid);
+        let toggle = gtk::ToggleButton::builder()
+            .label(crate::widgets::derivation::disclosure_label(&d, expanded))
+            .active(expanded)
+            .valign(gtk::Align::Center)
+            .tooltip_text("Show the step-by-step derivation (Ctrl+Shift+S)")
+            .css_classes(["steps-toggle"])
+            .build();
+        let revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(120)
+            .reveal_child(expanded)
+            .build();
+        if expanded {
+            revealer.set_child(Some(&crate::widgets::derivation::view(&d)));
+        }
+        let weak = self.downgrade();
+        toggle.connect_toggled(glib::clone!(
+            #[weak]
+            revealer,
+            move |t| {
+                let on = t.is_active();
+                t.set_label(&crate::widgets::derivation::disclosure_label(&d, on));
+                if on && revealer.child().is_none() {
+                    revealer.set_child(Some(&crate::widgets::derivation::view(&d)));
+                }
+                revealer.set_reveal_child(on);
+                if let Some(c) = Console::from_weak(&weak) {
+                    let mut set = c.inner.expanded.borrow_mut();
+                    if on {
+                        set.insert(sid);
+                    } else {
+                        set.remove(&sid);
+                    }
+                }
+            }
+        ));
+        row.append(&toggle);
+        let mut toggles = self.inner.step_toggles.borrow_mut();
+        if toggles.len() > 128 {
+            toggles.retain(|_, w| w.upgrade().is_some());
+        }
+        toggles.insert(sid, toggle.downgrade());
+        Some(revealer)
     }
 
     fn copy_last_result(&self) {
@@ -620,6 +733,10 @@ impl Console {
             }
             Some("console.clear") => {
                 self.clear_transcript();
+                return stop;
+            }
+            Some("console.toggle-steps") => {
+                self.toggle_steps();
                 return stop;
             }
             _ => {}
@@ -1068,6 +1185,7 @@ impl Console {
                 actions.set_opacity(1.0);
                 actions.set_can_target(true);
                 if let Some(c) = Console::from_weak(&weak) {
+                    c.inner.hovered_entry.set(Some(id));
                     let node = c.entry_node(id);
                     c.inner.ctx.selection().set_hovered(node);
                 }
@@ -1084,6 +1202,9 @@ impl Console {
                 actions.set_opacity(0.0);
                 actions.set_can_target(false);
                 if let Some(c) = Console::from_weak(&weak) {
+                    if c.inner.hovered_entry.get() == Some(id) {
+                        c.inner.hovered_entry.set(None);
+                    }
                     let sel = c.inner.ctx.selection();
                     let node = c.entry_node(id);
                     if node.is_some() && sel.hovered() == node {
@@ -1220,7 +1341,17 @@ impl Console {
                     .build(),
             );
         }
-        row.upcast()
+        let Some(revealer) = item.steps.and_then(|sid| self.steps_disclosure(sid, &row)) else {
+            return row.upcast();
+        };
+        let wrap = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        wrap.append(&row);
+        revealer.set_margin_start(16);
+        wrap.append(&revealer);
+        wrap.upcast()
     }
 
     /// Color swatch, a link selecting `node` and its value ("= 3").

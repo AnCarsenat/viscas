@@ -159,7 +159,7 @@ pub(crate) struct ConsoleState {
     derivations: VecDeque<(StepsId, Derivation)>,
     next_steps: StepsId,
     /// [`Engine::node_steps`] cache: node → (value revision, derivation).
-    node_steps: HashMap<NodeId, (u64, Option<Derivation>)>,
+    node_steps: std::cell::RefCell<HashMap<NodeId, (u64, Option<Derivation>)>>,
 }
 
 impl ConsoleState {
@@ -339,22 +339,23 @@ impl Engine {
     /// (`F := integrate(x e^x, x)`): the node's expression is evaluated
     /// again with step recording, in the scene's definitions. Cached per
     /// value revision. `None` for nodes without steps.
-    pub fn node_steps(&mut self, id: NodeId) -> Option<Derivation> {
+    pub fn node_steps(&self, id: NodeId) -> Option<Derivation> {
         let rev = self.evaluator().revision(id);
-        if let Some((r, d)) = self.console.node_steps.get(&id)
+        if let Some((r, d)) = self.console.node_steps.borrow().get(&id)
             && *r == rev
         {
             return d.clone();
         }
         let d = self.compute_node_steps(id);
-        if self.console.node_steps.len() > 256 {
-            self.console.node_steps.clear();
+        let mut cache = self.console.node_steps.borrow_mut();
+        if cache.len() > 256 {
+            cache.clear();
         }
-        self.console.node_steps.insert(id, (rev, d.clone()));
+        cache.insert(id, (rev, d.clone()));
         d
     }
 
-    fn compute_node_steps(&mut self, id: NodeId) -> Option<Derivation> {
+    fn compute_node_steps(&self, id: NodeId) -> Option<Derivation> {
         let expr = match &self.scene().get(id)?.kind {
             NodeKind::Variable { expr } => expr.clone(),
             _ => return None,
@@ -363,12 +364,10 @@ impl Engine {
             return None;
         }
         let settings = *self.settings();
-        let defs = self.defs_snapshot();
         let mut session = Session::new();
-        session.env = env_with(&defs);
+        session.env = self.evaluator().live_env();
         session.opts = self.evaluator().eval_options();
         session.parse = line_parse_options(&expr, &settings);
-        self.interrupt_flag().store(false, Ordering::Relaxed);
         let (r, steps) = trace(|| session.eval(&expr));
         let v = r.ok()?;
         let d = Derivation::build(steps, result_term(&v), viscas_core::cas::steps::DEFAULT_CAP);

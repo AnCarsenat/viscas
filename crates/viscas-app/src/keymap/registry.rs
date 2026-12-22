@@ -176,6 +176,13 @@ pub fn specs() -> Vec<ActionSpec> {
             Context::Console,
             &["Ctrl+l"],
         ),
+        ActionSpec::new(
+            "console.toggle-steps",
+            "Show/Hide Steps of the Last Result",
+            "Console",
+            Context::Console,
+            &["Ctrl+Shift+s"],
+        ),
     ]);
     EXTRA.with_borrow(|extra| {
         for spec in extra {

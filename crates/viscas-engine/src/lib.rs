@@ -69,5 +69,6 @@ pub use plot::{
     PlotStyle, Rebuild, ViewportId, render,
 };
 pub use settings::EngineSettings;
+pub use viscas_core::cas::steps::elided_text;
 pub use viscas_core::cas::{Derivation, Entry as StepEntry, Step, Term as StepTerm};
 pub use worker::{PlotPool, PlotResult};

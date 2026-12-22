@@ -80,6 +80,61 @@ button.console-chip {
 }
 button.console-chip:hover { background: alpha(@vx_ui_accent, 0.22); }
 
+button.steps-toggle {
+  min-height: 16px;
+  padding: 0 7px;
+  border-radius: 8px;
+  font-size: 11px;
+  color: @vx_ui_fg_dim;
+  background: alpha(@vx_ui_tint, 0.04);
+  border: 1px solid @vx_ui_line;
+  box-shadow: none;
+}
+button.steps-toggle:hover { color: @vx_ui_fg; background: alpha(@vx_ui_tint, 0.09); }
+button.steps-toggle:checked {
+  color: @vx_ui_accent_text;
+  background: alpha(@vx_ui_accent, 0.12);
+  border-color: alpha(@vx_ui_accent, 0.45);
+}
+.steps {
+  margin: 2px 0 4px 0;
+  padding: 4px 8px 6px 6px;
+  border-left: 2px solid alpha(@vx_ui_accent, 0.45);
+  background: alpha(@vx_ui_tint, 0.025);
+  border-radius: 0 4px 4px 0;
+}
+.steps-row { padding: 2px 0 3px 0; }
+.steps-row + .steps-row { border-top: 1px solid alpha(@vx_ui_line, 0.6); }
+.steps-number { color: @vx_console_hint; font-family: __MONO__; font-size: 10px; min-width: 14px; }
+.steps-rule {
+  color: @vx_ui_accent_text;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 7px;
+  background: alpha(@vx_ui_accent, 0.12);
+  border: 1px solid alpha(@vx_ui_accent, 0.35);
+}
+.steps-math { color: @vx_console_result; font-size: 13px; }
+.steps-math.after { color: @vx_console_text; }
+.steps-arrow { color: @vx_console_hint; font-size: 12px; }
+.steps-note { color: @vx_console_hint; font-size: 11px; font-style: italic; }
+.steps-elided { font-style: normal; }
+.steps-footer { margin-top: 3px; }
+button.steps-copy {
+  min-height: 14px;
+  padding: 0 5px;
+  font-size: 10px;
+  color: @vx_ui_fg_dim;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  box-shadow: none;
+}
+button.steps-copy:hover { color: @vx_ui_fg; border-color: @vx_ui_line; background: alpha(@vx_ui_tint, 0.06); }
+.steps-actions { opacity: 0.55; }
+.steps-row:hover .steps-actions { opacity: 1; }
+
 .console-swatch { min-width: 10px; min-height: 10px; }
 button.console-node-link {
   min-height: 16px;

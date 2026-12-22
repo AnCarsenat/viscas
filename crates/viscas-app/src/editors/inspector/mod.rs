@@ -238,6 +238,7 @@ impl Inspector {
                     content.push(self.export_panel(id));
                 }
                 KindTag::Viewport => content.push(self.viewport_panel(id)),
+                KindTag::Variable => content.push(self.derivation_panel(id)),
                 _ => {}
             }
         }
@@ -1522,6 +1523,37 @@ impl Inspector {
         });
         row.append(&copy);
         panel.append(&row);
+        panel
+    }
+
+    /// "Derivation": the step-by-step derivation of a value computed by a
+    /// CAS call (`F := integrate(x e^x, x)`); hidden for other values.
+    fn derivation_panel(&self, id: NodeId) -> Panel {
+        let panel = Panel::new("Derivation", true);
+        let slot = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .build();
+        panel.append(&slot);
+        let shown: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+        let widget = panel.widget().clone();
+        widget.set_visible(false);
+        self.add_refresher(move |e| {
+            let rev = e.evaluator().revision(id);
+            if shown.get() == Some(rev) {
+                return;
+            }
+            shown.set(Some(rev));
+            while let Some(c) = slot.first_child() {
+                slot.remove(&c);
+            }
+            match e.node_steps(id) {
+                Some(d) => {
+                    slot.append(&crate::widgets::derivation::view(&d));
+                    widget.set_visible(true);
+                }
+                None => widget.set_visible(false),
+            }
+        });
         panel
     }
 

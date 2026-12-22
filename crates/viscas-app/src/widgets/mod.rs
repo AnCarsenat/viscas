@@ -2,6 +2,7 @@
 //! later): Blender-style numeric field, color swatch, labelled property
 //! rows and collapsible panels.
 
+pub mod derivation;
 pub mod panel;
 pub mod row;
 pub mod scrub;
