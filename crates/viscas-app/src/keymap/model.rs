@@ -427,11 +427,9 @@ impl Context {
     /// Whether a binding of `self` deliberately wins over the same key in
     /// `other`: text-editing keys override Window keys while typing (e.g.
     /// Ctrl+Space completes instead of maximizing the area). Such pairs
-    /// are overrides, not conflicts. Console keys win over Window keys
-    /// while the console has focus too (Ctrl+Shift+S shows a result's
-    /// steps there; elsewhere it is still Save As).
+    /// are overrides, not conflicts.
     pub fn shadows(self, other: Context) -> bool {
-        matches!(self, Context::TextEditing | Context::Console) && other == Context::Window
+        self == Context::TextEditing && other == Context::Window
     }
 }
 

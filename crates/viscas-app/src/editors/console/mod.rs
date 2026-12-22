@@ -17,7 +17,7 @@
 //!
 //! CAS results carry a step-by-step derivation: an "N steps ▸"
 //! disclosure under the result expands it ([`crate::widgets::derivation`]);
-//! Ctrl+Shift+S (`console.toggle-steps`) toggles the hovered or newest one.
+//! Ctrl+Shift+D (`console.toggle-steps`) toggles the hovered or newest one.
 //!
 //! Completion, signature help, diagnostics, auto-pairing and the inline
 //! value preview come from [`crate::intellisense::Assist`].
@@ -141,7 +141,7 @@ struct Inner {
     error_color: RefCell<String>,
     /// The disclosure button of each derivation on screen.
     step_toggles: RefCell<std::collections::HashMap<StepsId, glib::WeakRef<gtk::ToggleButton>>>,
-    /// The entry under the pointer (Ctrl+Shift+S acts on it).
+    /// The entry under the pointer (Ctrl+Shift+D acts on it).
     hovered_entry: Cell<Option<u64>>,
     subs: RefCell<Vec<Subscription>>,
 }
@@ -422,7 +422,7 @@ impl Console {
     }
 
     /// Expands or collapses the derivation of the hovered entry, else of
-    /// the newest entry that has one (Ctrl+Shift+S).
+    /// the newest entry that has one (Ctrl+Shift+D).
     fn toggle_steps(&self) {
         let entries: Vec<(u64, Option<StepsId>)> = self
             .inner
@@ -485,7 +485,7 @@ impl Console {
             .label(crate::widgets::derivation::disclosure_label(&d, expanded))
             .active(expanded)
             .halign(gtk::Align::Start)
-            .tooltip_text("Show the step-by-step derivation (Ctrl+Shift+S)")
+            .tooltip_text("Show the step-by-step derivation (Ctrl+Shift+D)")
             .css_classes(["steps-toggle"])
             .build();
         let revealer = gtk::Revealer::builder()
