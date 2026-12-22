@@ -177,7 +177,8 @@ impl DepGraph {
                 }) {
                     Resolution::Split(letters)
                 } else {
-                    if reported.insert(&r.name) {
+                    // Unknown names in CAS arguments are symbols.
+                    if !r.symbolic && reported.insert(&r.name) {
                         g.diag(
                             n.id,
                             DiagnosticKind::UnknownName {

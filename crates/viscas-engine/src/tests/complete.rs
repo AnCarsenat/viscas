@@ -376,3 +376,44 @@ fn preview_gives_up_on_expensive_input() {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     assert!(task.run(cancel).is_none(), "cancelled before it starts");
 }
+
+#[test]
+fn cas_arguments_are_symbols_in_diagnostics() {
+    let e = engine();
+    // A typo-looking name is flagged outside a CAS call …
+    let d = e.diagnostics("sinn + 1", Scope::Console);
+    assert!(d.iter().any(|d| d.message.contains("sinn")), "{d:?}");
+    // … but is a symbol inside one, as for the evaluator.
+    for scope in [Scope::Console, Scope::Expression] {
+        for src in [
+            "simplify(sinn^2 - 1)",
+            "integrate(x e^x, x)",
+            "F := integrate(x e^x, x)",
+            "solve(sinn^2 = 4, sinn)",
+            "diff(cosx, cosx) + 1",
+        ] {
+            let d = e.diagnostics(src, scope);
+            assert!(d.is_empty(), "{src} ({scope:?}): {d:?}");
+        }
+    }
+    // Unknown functions inside a CAS call are still errors.
+    let d = e.diagnostics("integrate(foo(x), x)", Scope::Console);
+    assert!(
+        d.iter()
+            .any(|d| d.message.contains("unknown function `foo`")),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn cas_definition_node_has_no_unknown_name() {
+    let mut e = engine();
+    let f = var(&mut e, "F", "integrate(x e^x, x)");
+    e.update();
+    assert!(
+        e.scene().diagnostics(f).is_empty(),
+        "{:?}",
+        e.scene().diagnostics(f)
+    );
+    assert_eq!(e.value(f).unwrap().exact, "e^x·(x - 1)");
+}

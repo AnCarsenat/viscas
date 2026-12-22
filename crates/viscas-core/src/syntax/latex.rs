@@ -201,7 +201,7 @@ fn cas_call(name: &str, args: &[Expr]) -> Option<String> {
             args[2].to_latex(),
             wrap(&args[0], Prec::Mul)
         )),
-        ("sum", 4) => Some(format!(
+        ("sum" | "summation", 4) => Some(format!(
             "\\sum_{{{} = {}}}^{{{}}} {}",
             var(1)?,
             args[2].to_latex(),

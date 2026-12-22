@@ -201,7 +201,10 @@ mod tests {
     #[test]
     fn toggle_steps_keeps_save_as_free() {
         let list = specs();
-        let steps = list.iter().find(|s| s.id == "console.toggle-steps").unwrap();
+        let steps = list
+            .iter()
+            .find(|s| s.id == "console.toggle-steps")
+            .unwrap();
         assert_eq!(steps.defaults, vec![Chord::parse("Ctrl+Shift+d").unwrap()]);
         let km = KeymapPrefs::default();
         let save_as = Chord::parse("Ctrl+Shift+s").unwrap();

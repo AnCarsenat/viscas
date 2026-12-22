@@ -528,3 +528,41 @@ fn removed_nodes_leave_the_dirty_set() {
     s.remove(a).unwrap();
     assert!(s.take_dirty().is_empty());
 }
+
+#[test]
+fn cas_arguments_are_symbols_not_unknown_names() {
+    let mut s = Scene::new();
+    // (The bare scene's builtins oracle may not know every CAS function:
+    // only the symbols are checked.)
+    let symbols = ["x", "t", "u", "z", "k", "n", "p", "q"];
+    for src in [
+        "integrate(x e^x, x)",
+        "diff(sin(t^2), t)",
+        "limit(sin(u)/u, u, 0)",
+        "solve(z^2 = 4, z)",
+        "summation(k^2, k, 1, n)",
+        "simplify(p^2 - q^2)",
+    ] {
+        let name = s.unique_name("F");
+        let f = var(&mut s, &name, src);
+        assert!(
+            !has_kind(&s, f, |k| matches!(
+                k,
+                DiagnosticKind::UnknownName { name } if symbols.contains(&name.as_str())
+            )),
+            "{src}: {:?}",
+            s.diagnostics(f)
+        );
+    }
+    // Outside the CAS call the same name is still unknown.
+    let g = var(&mut s, "G", "integrate(x e^x, x) + w");
+    assert!(has_kind(
+        &s,
+        g,
+        |k| matches!(k, DiagnosticKind::UnknownName { name } if name == "w")
+    ));
+    // A node defining the name is still a dependency.
+    let a = var(&mut s, "a", "2");
+    let h = var(&mut s, "H", "integrate(a x, x)");
+    assert_eq!(s.graph().direct_upstream(h), vec![a]);
+}
