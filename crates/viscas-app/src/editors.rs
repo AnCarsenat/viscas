@@ -5,6 +5,7 @@
 //! will do and in which milestone.
 
 pub mod console;
+pub mod dep_graph;
 pub mod expressions;
 pub mod inspector;
 pub mod scene_tree;
