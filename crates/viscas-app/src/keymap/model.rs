@@ -377,15 +377,17 @@ pub enum Context {
     Window,
     Viewport,
     SceneTree,
+    DependencyGraph,
     Console,
     TextEditing,
 }
 
 impl Context {
-    pub const ALL: [Context; 5] = [
+    pub const ALL: [Context; 6] = [
         Context::Window,
         Context::Viewport,
         Context::SceneTree,
+        Context::DependencyGraph,
         Context::Console,
         Context::TextEditing,
     ];
@@ -395,6 +397,7 @@ impl Context {
             Context::Window => "window",
             Context::Viewport => "viewport",
             Context::SceneTree => "scene-tree",
+            Context::DependencyGraph => "dependency-graph",
             Context::Console => "console",
             Context::TextEditing => "text-editing",
         }
@@ -405,6 +408,7 @@ impl Context {
             Context::Window => "Window",
             Context::Viewport => "Viewport",
             Context::SceneTree => "Scene Tree",
+            Context::DependencyGraph => "Dependency Graph",
             Context::Console => "Console",
             Context::TextEditing => "Text Editing",
         }

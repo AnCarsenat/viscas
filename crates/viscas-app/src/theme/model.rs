@@ -302,6 +302,15 @@ section! {
         wire: "Wires",
         port: "Ports",
         port_active: "Active Port",
+        text: "Node Text",
+        text_dim: "Node Text Dim",
+        folder: "Capsule Fill",
+        folder_border: "Capsule Outline",
+        write_wire: "Write Wires",
+        selection: "Selection",
+        upstream: "Upstream Tint",
+        downstream: "Downstream Tint",
+        minimap: "Minimap",
     }
 }
 
@@ -410,6 +419,7 @@ impl Theme {
         }
         self.ui.accent_text = text;
         self.dep_graph.port_active = accent.with_alpha(self.dep_graph.port_active.alpha());
+        self.dep_graph.selection = accent.with_alpha(self.dep_graph.selection.alpha());
         // The selected tree row is an accent tint: it follows the accent.
         self.scene_tree.selected = accent.with_alpha(self.scene_tree.selected.alpha());
     }
@@ -464,6 +474,10 @@ impl Theme {
         add("scene text dim", s.text_dim, s.background);
         add("scene selected", s.text, s.selected.over(s.background));
         add("scene hovered", s.text, s.hovered.over(s.background));
+        let g = &self.dep_graph;
+        let node = g.capsule.over(g.background);
+        add("graph text", g.text, node);
+        add("graph text dim", g.text_dim, node);
         pairs
     }
 
@@ -581,11 +595,20 @@ pub fn viscas_dark() -> Theme {
         dep_graph: GraphColors {
             background: Color::hex(0x191919),
             dots: Color::hexa(0xffffff, 0.07),
-            capsule: Color::hexa(0xffffff, 0.025),
-            capsule_border: Color::hexa(0xffffff, 0.09),
-            wire: Color::hexa(0xffffff, 0.07),
-            port: Color::hexa(0xffffff, 0.16),
-            port_active: ORANGE.with_alpha(0.45),
+            capsule: Color::hex(0x2b2b2b),
+            capsule_border: Color::hexa(0xffffff, 0.1),
+            wire: Color::hexa(0xffffff, 0.32),
+            port: Color::hexa(0xffffff, 0.35),
+            port_active: ORANGE.with_alpha(0.9),
+            text: Color::hex(0xdcdcdc),
+            text_dim: Color::hex(0x9a9a9a),
+            folder: Color::hexa(0xffffff, 0.035),
+            folder_border: Color::hexa(0xffffff, 0.16),
+            write_wire: Color::hex(0xd08ae8),
+            selection: ORANGE,
+            upstream: Color::hex(0x4fa3f0),
+            downstream: Color::hex(0x8fcf5f),
+            minimap: Color::hexa(0x0c0c0c, 0.82),
         },
     };
     t.set_accent(ORANGE);
@@ -652,11 +675,20 @@ pub fn viscas_light() -> Theme {
         dep_graph: GraphColors {
             background: Color::hex(0xd9d9d9),
             dots: Color::hexa(0x000000, 0.13),
-            capsule: Color::hexa(0xffffff, 0.45),
-            capsule_border: Color::hexa(0x000000, 0.16),
-            wire: Color::hexa(0x000000, 0.18),
-            port: Color::hexa(0x000000, 0.3),
-            port_active: ORANGE.with_alpha(0.8),
+            capsule: Color::hex(0xf4f4f4),
+            capsule_border: Color::hexa(0x000000, 0.2),
+            wire: Color::hexa(0x000000, 0.4),
+            port: Color::hexa(0x000000, 0.4),
+            port_active: ORANGE.with_alpha(0.95),
+            text: Color::hex(0x1c1c1c),
+            text_dim: Color::hex(0x555555),
+            folder: Color::hexa(0x000000, 0.045),
+            folder_border: Color::hexa(0x000000, 0.22),
+            write_wire: Color::hex(0x9a3fbf),
+            selection: ORANGE,
+            upstream: Color::hex(0x1f6fc0),
+            downstream: Color::hex(0x3f8a1f),
+            minimap: Color::hexa(0xffffff, 0.85),
         },
     };
     t.set_accent(ORANGE);
@@ -712,10 +744,13 @@ pub fn high_contrast_dark() -> Theme {
     t.dep_graph = GraphColors {
         background: Color::hex(0x000000),
         dots: Color::hexa(0xffffff, 0.18),
-        capsule: Color::hexa(0xffffff, 0.06),
         capsule_border: Color::hexa(0xffffff, 0.4),
         wire: Color::hexa(0xffffff, 0.3),
         port: Color::hexa(0xffffff, 0.5),
+        capsule: Color::hex(0x141414),
+        text: Color::hex(0xffffff),
+        text_dim: Color::hex(0xd8d8d8),
+        folder_border: Color::hexa(0xffffff, 0.5),
         ..t.dep_graph
     };
     t.set_accent(Color::hex(0xffa64d));

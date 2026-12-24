@@ -197,3 +197,31 @@ fn rename_refactor_recursive_function() {
     assert_eq!(main_src(&s, f), "{n <= 1: 1, n fact(n - 1)}");
     assert!(s.diagnostics(f).is_empty());
 }
+
+#[test]
+fn repoint_edge_never_guesses_among_several_names() {
+    let mut s = Scene::new();
+    let a = var(&mut s, "a", "1");
+    let fit = s
+        .add(
+            None,
+            NodeContent::regression("y_1 ~ p x_1 + q", &["p", "q"]),
+        )
+        .unwrap();
+    assert_eq!(s.defines(fit).len(), 2);
+    let c = var(&mut s, "c", "a + 1");
+    match s.repoint_edge(c, a, fit) {
+        Err(SceneError::AmbiguousTarget { node, names }) => {
+            assert_eq!(node, fit);
+            assert_eq!(names, vec!["p", "q"]);
+        }
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(main_src(&s, c), "a + 1", "nothing rewritten");
+    assert_eq!(s.repoint_edge_as(c, a, fit, "q").unwrap(), 1);
+    assert_eq!(main_src(&s, c), "q + 1");
+    assert_eq!(
+        s.repoint_edge_as(c, fit, a, "zz"),
+        Err(SceneError::NotDefining(a))
+    );
+}

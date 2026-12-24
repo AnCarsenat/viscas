@@ -1,34 +1,30 @@
 //! Editor widgets hosted by areas (REQUIREMENTS §2).
 //!
-//! The Viewport, Scene Tree, Inspector, Console and Expressions editors are
-//! functional; every other editor shows an empty state describing what it
-//! will do and in which milestone.
+//! The Viewport, Scene Tree, Inspector, Console, Expressions and
+//! Dependency Graph editors are functional; every other editor shows an
+//! empty state describing what it will do and in which milestone.
 
 pub mod console;
+pub mod dep_graph;
 pub mod expressions;
 pub mod inspector;
 pub mod scene_tree;
 
 use std::any::Any;
-use std::f64::consts::PI;
 use std::rc::Rc;
 
+use gtk::gio;
 use gtk::prelude::*;
-use gtk::{cairo, gio};
 
 use crate::ctx::AppCtx;
 use crate::layout::{EditorKind, Layout};
 use crate::prefs::Preferences;
-use crate::theme::model::{Color, GraphColors};
 use crate::viewport::Viewport;
 use crate::workspace::Workspace;
 
 /// Editors that only show an empty state so far.
 pub fn is_unfinished(kind: EditorKind) -> bool {
-    matches!(
-        kind,
-        EditorKind::Sheet | EditorKind::Script | EditorKind::DependencyGraph
-    )
+    matches!(kind, EditorKind::Sheet | EditorKind::Script)
 }
 
 /// Workspaces built around unfinished editors.
@@ -51,7 +47,6 @@ pub fn substitute(kind: EditorKind) -> EditorKind {
     match kind {
         EditorKind::Sheet => EditorKind::Expressions,
         EditorKind::Script => EditorKind::Console,
-        EditorKind::DependencyGraph => EditorKind::Viewport,
         other => other,
     }
 }
@@ -194,13 +189,17 @@ impl Editor {
                     _state: Some(Rc::new(inspector)),
                 }
             }
-            EditorKind::DependencyGraph => Self {
-                kind,
-                widget: canvas_placeholder(kind, ctx),
-                viewport: None,
-                header: None,
-                _state: None,
-            },
+            EditorKind::DependencyGraph => {
+                let graph = dep_graph::DepGraph::new(ctx);
+                let widget = graph.widget();
+                Self {
+                    kind,
+                    widget,
+                    viewport: None,
+                    header: Some(Rc::new(move || graph.header_widgets())),
+                    _state: None,
+                }
+            }
             _ => Self {
                 kind,
                 widget: placeholder(kind, ctx),
@@ -234,11 +233,12 @@ fn header_menus(kind: EditorKind) -> &'static [(&'static str, &'static [&'static
         EditorKind::Viewport => &[], // built by the viewport itself
         // The scene tree and inspector have their own toolbars.
         EditorKind::SceneTree | EditorKind::Inspector => &[],
-        // Console and Expressions put their tools in the header directly.
-        EditorKind::Console | EditorKind::Expressions => &[],
+        // Console, Expressions and the graph put their tools in the header
+        // directly.
+        EditorKind::Console | EditorKind::Expressions | EditorKind::DependencyGraph => &[],
         // Unfinished editors get their menus with their features (no
         // dead, insensitive menus meanwhile).
-        EditorKind::Sheet | EditorKind::Script | EditorKind::DependencyGraph => &[],
+        EditorKind::Sheet | EditorKind::Script => &[],
     }
 }
 
@@ -315,106 +315,6 @@ fn placeholder(kind: EditorKind, ctx: &AppCtx) -> gtk::Widget {
         .child(&empty_state(kind, ctx))
         .build();
     scrolled.upcast()
-}
-
-/// Dependency Graph empty state: a hint of the infinite node canvas (dot
-/// grid and a few capsules wired together) behind the text.
-fn canvas_placeholder(kind: EditorKind, ctx: &AppCtx) -> gtk::Widget {
-    let canvas = gtk::DrawingArea::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    let draw_ctx = ctx.downgrade();
-    canvas.set_draw_func(move |_, cr, w, h| {
-        if let Some(ctx) = draw_ctx.upgrade() {
-            let colors = ctx.preferences().with(|p| p.effective_theme().dep_graph);
-            draw_canvas_hint(cr, f64::from(w), f64::from(h), &colors);
-        }
-    });
-    let weak_canvas = canvas.downgrade();
-    ctx.preferences()
-        .connect_changed_for(weak_canvas, |canvas, _| canvas.queue_draw());
-    let overlay = gtk::Overlay::builder()
-        .child(&canvas)
-        .css_classes(["placeholder"])
-        .build();
-    let text = empty_state(kind, ctx);
-    text.set_can_target(false);
-    overlay.add_overlay(&text);
-    overlay.upcast()
-}
-
-/// Sets `color` as the cairo source.
-fn set(cr: &cairo::Context, color: Color) {
-    let (r, g, b, a) = color.rgba_f64();
-    cr.set_source_rgba(r, g, b, a);
-}
-
-fn draw_canvas_hint(cr: &cairo::Context, w: f64, h: f64, colors: &GraphColors) {
-    if w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    set(cr, colors.background);
-    let _ = cr.paint();
-
-    // Dot grid.
-    const STEP: f64 = 18.0;
-    set(cr, colors.dots);
-    let mut y = (h / 2.0) % STEP;
-    while y < h {
-        let mut x = (w / 2.0) % STEP;
-        while x < w {
-            cr.rectangle(x.floor(), y.floor(), 1.0, 1.0);
-            x += STEP;
-        }
-        y += STEP;
-    }
-    let _ = cr.fill();
-
-    // Faint capsules around the text, as if nodes were drifting by.
-    let (cx, cy) = (w / 2.0, h / 2.0);
-    let capsules = [
-        (cx - 300.0, cy - 150.0, 120.0),
-        (cx + 190.0, cy - 120.0, 104.0),
-        (cx - 250.0, cy + 110.0, 96.0),
-        (cx + 160.0, cy + 130.0, 128.0),
-    ];
-    cr.set_line_width(1.0);
-    set(cr, colors.wire);
-    let wires = [(0, 1), (2, 3), (0, 3)];
-    for (from, to) in wires {
-        let (ax, ay, aw) = capsules[from];
-        let (bx, by, _) = capsules[to];
-        let (sx, sy) = (ax + aw, ay + 11.0);
-        let (ex, ey) = (bx, by + 11.0);
-        let dx = ((ex - sx).abs() / 2.0).max(40.0);
-        cr.move_to(sx, sy);
-        cr.curve_to(sx + dx, sy, ex - dx, ey, ex, ey);
-        let _ = cr.stroke();
-    }
-    for (x, y, width) in capsules {
-        capsule(cr, x + 0.5, y + 0.5, width, 22.0);
-        set(cr, colors.capsule);
-        let _ = cr.fill_preserve();
-        set(cr, colors.capsule_border);
-        let _ = cr.stroke();
-        // Ports, the right one in the accent color.
-        set(cr, colors.port);
-        cr.arc(x, y + 11.0, 2.5, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-        set(cr, colors.port_active);
-        cr.arc(x + width, y + 11.0, 2.5, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-    }
-}
-
-/// Adds a pill-shaped path (fully rounded ends) to `cr`.
-fn capsule(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64) {
-    let r = h / 2.0;
-    cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -PI / 2.0, PI / 2.0);
-    cr.arc(x + r, y + r, r, PI / 2.0, 3.0 * PI / 2.0);
-    cr.close_path();
 }
 
 #[cfg(test)]

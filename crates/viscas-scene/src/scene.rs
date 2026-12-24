@@ -54,6 +54,12 @@ pub enum SceneError {
     },
     /// The node defines no name (needed as a re-point target).
     NotDefining(NodeId),
+    /// The re-point target defines several names and none is implied:
+    /// pick one with [`Scene::repoint_edge_as`].
+    AmbiguousTarget {
+        node: NodeId,
+        names: Vec<String>,
+    },
     /// A node with this id already exists.
     IdInUse(NodeId),
     /// No more node ids can be allocated.
@@ -80,6 +86,9 @@ impl fmt::Display for SceneError {
                 write!(f, "source of {node} ({field}) changed under the edit")
             }
             SceneError::NotDefining(id) => write!(f, "{id} defines no name"),
+            SceneError::AmbiguousTarget { node, names } => {
+                write!(f, "{node} defines several names ({})", names.join(", "))
+            }
             SceneError::IdInUse(id) => write!(f, "node id {id} is already in use"),
             SceneError::IdsExhausted => f.write_str("node ids exhausted"),
         }
@@ -134,6 +143,19 @@ fn is_ident_text(text: &str, name: &str) -> bool {
         && matches!(tokens.as_slice(), [t, e]
             if matches!(&t.kind, TokenKind::Ident(n) if n == name)
             && matches!(e.kind, TokenKind::Eof))
+}
+
+/// Prefix of the props that place a node within its parent (canvas
+/// positions of the dependency graph, `graph.x` / `graph.y`). They are
+/// relative to the parent, so they are dropped when a node moves to
+/// another parent and on the root of a duplicate.
+pub const PLACEMENT_PREFIX: &str = "graph.";
+
+/// Removes the placement props; returns whether there were any.
+fn strip_placement(c: &mut NodeContent) -> bool {
+    let before = c.props.len();
+    c.props.retain(|k, _| !k.starts_with(PLACEMENT_PREFIX));
+    c.props.len() != before
 }
 
 /// A document's node tree with its reactive dependency graph.
@@ -1005,14 +1027,20 @@ impl Scene {
         }
         self.check_index(parent, index, Some(id))?;
         let from_index = self.index_in_parent(id).unwrap_or(0);
-        self.execute(
-            "Move node",
-            Command::Move {
-                id,
-                from: (from_parent, from_index),
-                to: (parent, index),
-            },
-        )
+        let mv = Command::Move {
+            id,
+            from: (from_parent, from_index),
+            to: (parent, index),
+        };
+        let mut placed = self.node(id)?.content();
+        if from_parent == parent || !strip_placement(&mut placed) {
+            return self.execute("Move node", mv);
+        }
+        // A new parent: positions relative to the old one mean nothing.
+        self.transaction("Move node", |s| {
+            s.execute("Move node", mv)?;
+            s.set_content(id, placed, None, "Move node")
+        })
     }
 
     /// Move `id` to `index` among its current siblings.
@@ -1301,15 +1329,36 @@ impl Scene {
     }
 
     /// Patch-cable helper: rewrite exactly the occurrences in `dependent`
-    /// that resolve to `from` (whatever name they use) so they refer to the
+    /// that resolve to `from` (whatever name they use) so they refer to a
     /// name `to` defines. Returns the number of rewritten occurrences.
+    ///
+    /// When `to` defines several names nothing is guessed: the call fails
+    /// with [`SceneError::AmbiguousTarget`] and the caller picks one with
+    /// [`Scene::repoint_edge_as`].
     pub fn repoint_edge(&mut self, dependent: NodeId, from: NodeId, to: NodeId) -> Result<usize> {
         self.node(from)?;
-        let new = self
-            .defines(to)
-            .first()
-            .cloned()
-            .ok_or(SceneError::NotDefining(to))?;
+        let names = self.defines(to).to_vec();
+        let name = match names.as_slice() {
+            [] => return Err(SceneError::NotDefining(to)),
+            [one] => one.clone(),
+            _ => return Err(SceneError::AmbiguousTarget { node: to, names }),
+        };
+        self.repoint_edge_as(dependent, from, to, &name)
+    }
+
+    /// [`Scene::repoint_edge`] to the name `name` of `to`.
+    pub fn repoint_edge_as(
+        &mut self,
+        dependent: NodeId,
+        from: NodeId,
+        to: NodeId,
+        name: &str,
+    ) -> Result<usize> {
+        self.node(from)?;
+        if !self.defines(to).iter().any(|n| n == name) {
+            return Err(SceneError::NotDefining(to));
+        }
+        let new = name.to_owned();
         self.apply_plan(
             dependent,
             &|occ| pick_node(occ, from, &new),
@@ -1413,6 +1462,12 @@ impl Scene {
             copy.parent = orig.parent.map(|p| ids.get(&p).copied().unwrap_or(p));
             copy.children = orig.children.iter().map(|c| ids[c]).collect();
             nodes.push(copy);
+        }
+        // The copy gets a place of its own (it would sit exactly on the
+        // original otherwise).
+        let mut root_content = nodes[0].content();
+        if strip_placement(&mut root_content) {
+            nodes[0].set_content(root_content);
         }
         let root = nodes[0].id;
         self.execute(

@@ -585,3 +585,48 @@ fn every_kind_can_be_added() {
     }
     assert_eq!(tags.len(), KindTag::ALL.len());
 }
+
+fn placed(s: &mut Scene, id: NodeId) {
+    s.update(id, |c| {
+        c.props.insert("graph.x".into(), PropValue::Float(10.0));
+        c.props.insert("graph.y".into(), PropValue::Float(20.0));
+        c.props.insert("note".into(), PropValue::Bool(true));
+    })
+    .unwrap();
+}
+
+#[test]
+fn reparenting_drops_placement_props_in_one_step() {
+    let mut s = Scene::new();
+    let f = folder(&mut s, None, "F");
+    let a = s.add(None, NodeContent::variable("a", "1")).unwrap();
+    placed(&mut s, a);
+    // Reordering among the same siblings keeps the place.
+    s.move_node(a, None, 0).unwrap();
+    assert!(s.get(a).unwrap().props.contains_key("graph.x"));
+    let depth = s.undo_depth();
+    s.move_node(a, Some(f), 0).unwrap();
+    let props = &s.get(a).unwrap().props;
+    assert!(!props.contains_key("graph.x") && !props.contains_key("graph.y"));
+    assert!(props.contains_key("note"), "other props stay");
+    assert_eq!(s.undo_depth(), depth + 1, "one undo step");
+    assert!(s.undo());
+    assert_eq!(s.parent(a), None);
+    assert!(s.get(a).unwrap().props.contains_key("graph.x"));
+}
+
+#[test]
+fn duplicate_root_gets_a_place_of_its_own() {
+    let mut s = Scene::new();
+    let f = folder(&mut s, None, "F");
+    let c = s.add(Some(f), NodeContent::variable("c", "1")).unwrap();
+    placed(&mut s, f);
+    placed(&mut s, c);
+    let copy = s.duplicate(f).unwrap();
+    assert!(!s.get(copy).unwrap().props.contains_key("graph.x"));
+    let inner = s.children(Some(copy))[0];
+    assert!(
+        s.get(inner).unwrap().props.contains_key("graph.x"),
+        "children keep their place inside the copy"
+    );
+}

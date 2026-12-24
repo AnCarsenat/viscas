@@ -43,4 +43,4 @@ pub use node::{
     NodeContent, NodeId, NodeKind, ParseMode, Projection, PropValue, ScriptLanguage, Source,
     SourceField, Style,
 };
-pub use scene::{DepthFirst, RenameReport, Scene, SceneError};
+pub use scene::{DepthFirst, PLACEMENT_PREFIX, RenameReport, Scene, SceneError};

@@ -781,12 +781,12 @@ impl SceneTree {
         add_action(
             "reveal",
             Rc::new(|t, _| {
-                let playful = t.inner.ctx.preferences().with(|p| p.interface.playful);
-                t.toast(if playful {
-                    "The Dependency Graph is still growing its wires (M4)"
-                } else {
-                    "Dependency Graph is not available yet"
-                });
+                if let Some(id) = t.inner.ctx.selection().selected().last().copied() {
+                    let _ = t
+                        .inner
+                        .root
+                        .activate_action("win.reveal-in-graph", Some(&id.0.to_variant()));
+                }
             }),
             false,
         );

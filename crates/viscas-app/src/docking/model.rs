@@ -577,6 +577,32 @@ impl WorkspaceLayout {
         ok(self.layout_of_mut(id)?.select_tab(id, index))
     }
 
+    /// Brings an editor of `kind` to front: its first tab anywhere in the
+    /// workspace is selected; without one, a new tab of `kind` is added to
+    /// area `fallback` and shown. Returns the area showing it.
+    pub fn reveal_editor(
+        &mut self,
+        kind: EditorKind,
+        fallback: AreaId,
+        ids: &mut IdGen,
+    ) -> Result<AreaId, Refusal> {
+        let existing = self.all_tabs().into_iter().find(|(_, t)| t.editor == kind);
+        if let Some((area, tab)) = existing {
+            let index = self
+                .tabs(area)
+                .and_then(|t| t.list().iter().position(|x| x.id == tab.id))
+                .ok_or(Refusal::Invalid)?;
+            self.select_tab(area, index)?;
+            return Ok(area);
+        }
+        let tab = Tab {
+            id: ids.tab(),
+            editor: kind,
+        };
+        ok(self.layout_of_mut(fallback)?.add_tab(fallback, tab, None))?;
+        Ok(fallback)
+    }
+
     /// Shows the next/previous tab of area `id`.
     pub fn cycle_tab(&mut self, id: AreaId, delta: isize) -> Result<(), Refusal> {
         ok(self.layout_of_mut(id)?.cycle_tab(id, delta))
@@ -790,6 +816,24 @@ mod tests {
     const SCENE: AreaId = AreaId(2);
     const VIEW: AreaId = AreaId(4);
     const CONSOLE: AreaId = AreaId(5);
+
+    #[test]
+    fn reveal_editor_selects_or_adds_a_tab() {
+        let (mut w, mut ids) = ws();
+        // None yet: a new tab in the fallback area, shown.
+        let a = w.reveal_editor(DependencyGraph, CONSOLE, &mut ids).unwrap();
+        assert_eq!(a, CONSOLE);
+        assert_eq!(w.editor(CONSOLE), Some(DependencyGraph));
+        assert_eq!(w.tabs(CONSOLE).unwrap().list().len(), 2);
+        // Behind another tab: selected again, nothing added.
+        w.select_tab(CONSOLE, 0).unwrap();
+        assert_eq!(w.editor(CONSOLE), Some(Console));
+        let a = w.reveal_editor(DependencyGraph, VIEW, &mut ids).unwrap();
+        assert_eq!(a, CONSOLE);
+        assert_eq!(w.editor(CONSOLE), Some(DependencyGraph));
+        assert_eq!(w.tabs(CONSOLE).unwrap().list().len(), 2);
+        assert_eq!(w.tabs(VIEW).unwrap().list().len(), 1);
+    }
 
     #[test]
     fn tear_off_and_dock_back() {
