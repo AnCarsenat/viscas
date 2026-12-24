@@ -111,7 +111,7 @@ pub struct Interior {
 }
 
 impl Interior {
-    pub fn to_world(&self, local: (f64, f64)) -> (f64, f64) {
+    pub fn to_world(self, local: (f64, f64)) -> (f64, f64) {
         (
             self.origin.0 + local.0 * self.scale,
             self.origin.1 + local.1 * self.scale,
@@ -119,7 +119,7 @@ impl Interior {
     }
 
     #[cfg(test)]
-    pub fn to_local(&self, world: (f64, f64)) -> (f64, f64) {
+    pub fn to_local(self, world: (f64, f64)) -> (f64, f64) {
         (
             (world.0 - self.origin.0) / self.scale,
             (world.1 - self.origin.1) / self.scale,
@@ -247,9 +247,12 @@ fn lift(scene: &Scene, id: NodeId, frame: Option<NodeId>) -> Option<NodeId> {
     }
 }
 
+/// A child of a frame: node, local position, local size.
+type Placement = (NodeId, (f64, f64), (f64, f64));
+
 struct Frame {
     /// Child, local position, local size.
-    children: Vec<(NodeId, (f64, f64), (f64, f64))>,
+    children: Vec<Placement>,
     fit: Fit,
 }
 
@@ -445,7 +448,7 @@ fn measure(
             positions[i] = Some((ox + auto[j].0, oy + auto[j].1));
         }
     }
-    let children: Vec<(NodeId, (f64, f64), (f64, f64))> = kids
+    let children: Vec<Placement> = kids
         .iter()
         .enumerate()
         .map(|(i, &c)| (c, positions[i].unwrap_or_default(), sizes[i]))

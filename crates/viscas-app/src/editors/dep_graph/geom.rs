@@ -106,14 +106,14 @@ impl Default for Camera {
 }
 
 impl Camera {
-    pub fn to_screen(&self, p: (f64, f64), size: (f64, f64)) -> (f64, f64) {
+    pub fn to_screen(self, p: (f64, f64), size: (f64, f64)) -> (f64, f64) {
         (
             (p.0 - self.cx) * self.zoom + size.0 / 2.0,
             (p.1 - self.cy) * self.zoom + size.1 / 2.0,
         )
     }
 
-    pub fn to_world(&self, s: (f64, f64), size: (f64, f64)) -> (f64, f64) {
+    pub fn to_world(self, s: (f64, f64), size: (f64, f64)) -> (f64, f64) {
         (
             (s.0 - size.0 / 2.0) / self.zoom + self.cx,
             (s.1 - size.1 / 2.0) / self.zoom + self.cy,
@@ -251,8 +251,13 @@ impl Cable {
     pub fn between(out: (f64, f64), inp: (f64, f64), unit: f64) -> Cable {
         let dx = inp.0 - out.0;
         let dist = (dx * dx + (inp.1 - out.1).powi(2)).sqrt();
-        // Horizontal handles; a backwards cable loops around.
-        let reach = (dx.abs() * 0.5).max(48.0 * unit);
+        // Horizontal handles; a backwards cable makes a modest loop
+        // instead of swinging across the canvas.
+        let reach = if dx >= 0.0 {
+            (dx * 0.5).max(48.0 * unit)
+        } else {
+            60.0 * unit + dx.abs() * 0.1
+        };
         let sag = (dist * 0.12).min(40.0 * unit);
         Cable {
             p0: out,

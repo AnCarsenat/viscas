@@ -135,6 +135,9 @@ fn text(
     layout.set_text(s);
     cr.move_to(x, y);
     pangocairo::functions::show_layout(cr, layout);
+    // Leave no current point behind: the next arc would draw a line
+    // from it.
+    cr.new_path();
     f64::from(layout.pixel_size().0)
 }
 
@@ -242,6 +245,7 @@ fn draw_ports(cr: &cairo::Context, f: &Frame<'_>, i: usize, dim: bool) {
     let g = &f.colors.graph;
     for p in [it.in_port(), it.out_port()] {
         let (x, y) = f.pt(p);
+        cr.new_path();
         cr.arc(x, y, r, 0.0, 2.0 * PI);
         set_dim(cr, g.background, dim);
         let _ = cr.fill_preserve();
@@ -405,6 +409,10 @@ fn draw_capsule(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: u
     if sc >= TEXT_SCALE
         && let Some(n) = info
     {
+        // Header text stops growing past 160 %: deep inside a capsule its
+        // title is a label, not a billboard.
+        let ts = sc.min(1.6);
+        let ty = r.y + (HEADER * sc - 17.0 * ts) / 2.0;
         let count = match n.contents {
             1 => "1 node".to_owned(),
             k => format!("{k} nodes"),
@@ -415,9 +423,9 @@ fn draw_capsule(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: u
             layout,
             f.font,
             &count,
-            (r.right() - 90.0 * sc, r.y + 10.0 * sc),
-            80.0 * sc,
-            10.5 * sc,
+            (r.right() - 90.0 * ts, ty + 2.0 * ts),
+            80.0 * ts,
+            10.5 * ts,
             false,
         );
         set_dim(cr, n.color, dim);
@@ -426,9 +434,9 @@ fn draw_capsule(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: u
             layout,
             f.font,
             if open { "▾" } else { "▸" },
-            (r.x + 14.0 * sc, r.y + 8.0 * sc),
-            20.0 * sc,
-            13.0 * sc,
+            (r.x + 14.0 * ts, ty),
+            20.0 * ts,
+            13.0 * ts,
             true,
         );
         set_dim(cr, g.text, dim);
@@ -437,9 +445,9 @@ fn draw_capsule(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: u
             layout,
             f.font,
             &n.title,
-            (r.x + 32.0 * sc, r.y + 8.0 * sc),
-            r.w - 130.0 * sc,
-            12.5 * sc,
+            (r.x + 32.0 * ts, ty),
+            r.w - 130.0 * ts,
+            12.5 * ts,
             true,
         );
         if !open {
@@ -675,7 +683,7 @@ fn draw_minimap(cr: &cairo::Context, f: &Frame<'_>) {
         }
     }
     let v = map(&f.cam.visible(f.size));
-    set(cr, g.selection.with_alpha(0.15));
+    set(cr, g.selection.with_alpha(0.06));
     cr.rectangle(v.x, v.y, v.w, v.h);
     let _ = cr.fill_preserve();
     set(cr, g.selection);
