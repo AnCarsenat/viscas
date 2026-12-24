@@ -366,10 +366,12 @@ mod tests {
         assert!(stored.leaves().iter().any(|(_, k)| *k == EditorKind::Sheet));
         assert_eq!(displayed_layout(&stored, true), stored);
         let mut prefs = Preferences::default();
-        assert!(!prefs.interface.show_unfinished, "off by default");
-        assert!(!workspace_shown(Workspace::Data, &prefs));
-        assert!(editor_shown(EditorKind::Console, &prefs));
-        prefs.interface.show_unfinished = true;
+        assert!(prefs.interface.show_unfinished, "on by default");
+        assert!(workspace_shown(Workspace::Data, &prefs));
         assert!(editor_shown(EditorKind::Sheet, &prefs));
+        prefs.interface.show_unfinished = false;
+        assert!(!workspace_shown(Workspace::Data, &prefs));
+        assert!(!editor_shown(EditorKind::Sheet, &prefs));
+        assert!(editor_shown(EditorKind::Console, &prefs));
     }
 }

@@ -107,7 +107,7 @@ pub struct Interface {
     /// How GTK rasterizes text.
     pub font_rendering: FontRendering,
     /// Show the Data/Script workspaces and the editors that are not built
-    /// yet (Sheet, Script, Dependency Graph).
+    /// yet (Sheet, Script). On by default: hiding them is opt-in.
     pub show_unfinished: bool,
 }
 
@@ -120,7 +120,7 @@ impl Default for Interface {
             tooltips: true,
             playful: true,
             font_rendering: FontRendering::default(),
-            show_unfinished: false,
+            show_unfinished: true,
         }
     }
 }
