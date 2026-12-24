@@ -649,6 +649,28 @@ pub fn drag_roots(model: &GraphModel, ids: &[NodeId]) -> Vec<usize> {
         .collect()
 }
 
+/// Current positions of every box sharing a capsule with one of `ids`
+/// (the boxes a drag of `ids` must hold still).
+pub fn pin_siblings(model: &GraphModel, ids: &[NodeId]) -> Vec<(NodeId, (f64, f64))> {
+    let mut frames: Vec<Option<usize>> = Vec::new();
+    for id in ids {
+        if let Some(&i) = model.index.get(id) {
+            let p = model.items[i].parent;
+            if !frames.contains(&p) {
+                frames.push(p);
+            }
+        }
+    }
+    frames
+        .into_iter()
+        .flat_map(|p| match p {
+            Some(p) => model.items[p].children.as_slice(),
+            None => model.roots.as_slice(),
+        })
+        .map(|&c| (model.items[c].id, model.items[c].local))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Navigation
 // ---------------------------------------------------------------------------
@@ -1025,6 +1047,28 @@ mod tests {
         assert_eq!(m.item(f).unwrap().rect.w, base.item(f).unwrap().rect.w);
         let inner = m.item(f).unwrap().interior.unwrap();
         assert_eq!(inner.scale, base.item(f).unwrap().interior.unwrap().scale);
+    }
+
+    #[test]
+    fn dragging_one_box_keeps_its_siblings_still() {
+        let (s, [a, b, f, c, d, p]) = sample();
+        let m = GraphModel::of(&s, &Overrides::default());
+        let mut pins = pin_siblings(&m, &[b]);
+        pins.sort_by_key(|x| x.0);
+        let mut want: Vec<(NodeId, (f64, f64))> = [a, b, f, p]
+            .iter()
+            .map(|&id| (id, m.item(id).unwrap().local))
+            .collect();
+        want.sort_by_key(|x| x.0);
+        assert_eq!(pins, want);
+        let mut over = Overrides::default();
+        over.positions.extend(pins);
+        over.positions.insert(b, (-900.0, 0.0));
+        let moved = GraphModel::of(&s, &over);
+        for id in [a, f, p, c, d] {
+            assert_eq!(moved.item(id).unwrap().rect, m.item(id).unwrap().rect);
+        }
+        assert_eq!(pin_siblings(&m, &[c]).len(), 2, "c's capsule only");
     }
 
     #[test]

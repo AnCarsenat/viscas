@@ -959,6 +959,13 @@ impl DepGraph {
                     return Drag::None;
                 }
                 st.over.fits = st.model.fits.clone();
+                // Pin the siblings where they are: once one box has a
+                // stored position the automatic layout would otherwise
+                // reflow the others under the pointer. They are stored with
+                // the move, so the capsule keeps the arrangement the user saw.
+                let pinned =
+                    model::pin_siblings(&st.model, &items.iter().map(|x| x.0).collect::<Vec<_>>());
+                st.over.positions.extend(pinned);
                 Drag::Move { start, items }
             }
             Target::Wire(w) => {
