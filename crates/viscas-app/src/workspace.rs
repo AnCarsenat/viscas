@@ -57,12 +57,17 @@ impl Workspace {
                 Node::split(V, 0.4, leaf(SceneTree), leaf(Console)),
                 Node::split(H, 0.76, leaf(Viewport), leaf(Inspector)),
             ),
-            // Console | [Viewport / Expressions]
+            // Console | [Viewport / Expressions + Dependency Graph tabs]
             Workspace::Algebra => Node::split(
                 H,
                 0.55,
                 leaf(Console),
-                Node::split(V, 0.6, leaf(Viewport), leaf(Expressions)),
+                Node::split(
+                    V,
+                    0.6,
+                    leaf(Viewport),
+                    Node::tabbed(&[Expressions, DependencyGraph]),
+                ),
             ),
             // Sheet | [Viewport / Inspector]
             Workspace::Data => Node::split(

@@ -158,3 +158,26 @@ button.node-chip {
 }
 button.node-chip.dep-up { box-shadow: inset 2px 0 @vc_tree_upstream; }
 button.node-chip.dep-down { box-shadow: inset 2px 0 @vc_tree_downstream; }
+
+/* ---- Dependency graph ------------------------------------------------ */
+
+.graph-crumbs {
+  padding: 1px 3px;
+  border-radius: 5px;
+  background: alpha(@vc_bg0, 0.82);
+  box-shadow: 0 1px 4px alpha(@vc_shadow, 0.35);
+}
+.graph-crumbs button.graph-crumb {
+  min-height: 0;
+  padding: 2px 6px;
+  color: @vc_fg_dim;
+}
+.graph-crumbs button.graph-crumb.current { color: @vc_fg_strong; font-weight: bold; }
+.graph-crumb-sep { color: @vc_fg_faint; }
+.graph-empty {
+  padding: 10px 16px;
+  border-radius: 6px;
+  color: @vc_fg_dim;
+  background: alpha(@vc_bg0, 0.7);
+}
+.graph-search { min-height: 0; }

@@ -118,6 +118,7 @@ impl Interior {
         )
     }
 
+    #[cfg(test)]
     pub fn to_local(&self, world: (f64, f64)) -> (f64, f64) {
         (
             (world.0 - self.origin.0) / self.scale,

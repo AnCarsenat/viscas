@@ -781,12 +781,19 @@ impl SceneTree {
         add_action(
             "reveal",
             Rc::new(|t, _| {
-                let playful = t.inner.ctx.preferences().with(|p| p.interface.playful);
-                t.toast(if playful {
-                    "The Dependency Graph is still growing its wires (M4)"
-                } else {
-                    "Dependency Graph is not available yet"
-                });
+                let target = t.inner.ctx.selection().selected().last().copied();
+                match (crate::editors::dep_graph::active(), target) {
+                    (Some(graph), Some(id)) => graph.go_to(id),
+                    (None, Some(_)) => {
+                        let playful = t.inner.ctx.preferences().with(|p| p.interface.playful);
+                        t.toast(if playful {
+                            "No graph on screen — open a Dependency Graph area to watch the wires"
+                        } else {
+                            "Open a Dependency Graph area first"
+                        });
+                    }
+                    _ => {}
+                }
             }),
             false,
         );

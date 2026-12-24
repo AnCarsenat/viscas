@@ -535,7 +535,6 @@ impl Node {
 
     /// A leaf with several tabs (the first shown); ids are assigned by
     /// [`Layout::new`].
-    #[cfg(test)]
     pub fn tabbed(editors: &[EditorKind]) -> Self {
         let mut n = Node::leaf(editors[0]);
         if let Node::Leaf { tabs, .. } = &mut n {

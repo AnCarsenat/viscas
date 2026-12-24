@@ -25,8 +25,8 @@ pub fn install(window: &gtk::ApplicationWindow, ctx: &AppCtx) {
     ctx.add_command_provider(crate::viewport::ViewportCommands::new(ctx));
 }
 
-/// "Go to node: Plot1": selects the node (the tree reveals it) and frames
-/// it in the active viewport.
+/// "Go to node: Plot1": selects the node (the tree reveals it), frames
+/// it in the active viewport and glides a visible dependency graph to it.
 struct NodeIndex {
     ctx: WeakCtx,
     /// Node ids and display names, for one scene revision.
@@ -74,6 +74,9 @@ impl CommandProvider for NodeIndex {
                         ctx.selection().set_selected([id]);
                         if let Some(vp) = crate::viewport::active() {
                             vp.frame_node(id);
+                        }
+                        if let Some(graph) = crate::editors::dep_graph::active() {
+                            graph.go_to(id);
                         }
                     }),
                 }
