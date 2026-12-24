@@ -203,7 +203,10 @@ fn repoint_edge_never_guesses_among_several_names() {
     let mut s = Scene::new();
     let a = var(&mut s, "a", "1");
     let fit = s
-        .add(None, NodeContent::regression("y_1 ~ p x_1 + q", &["p", "q"]))
+        .add(
+            None,
+            NodeContent::regression("y_1 ~ p x_1 + q", &["p", "q"]),
+        )
         .unwrap();
     assert_eq!(s.defines(fit).len(), 2);
     let c = var(&mut s, "c", "a + 1");

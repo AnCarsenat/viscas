@@ -651,6 +651,25 @@ impl Areas {
         });
     }
 
+    /// Brings an editor of `kind` to front in the current workspace (its
+    /// tab is selected, or a new tab opens in the active area).
+    pub fn reveal_editor(&self, kind: EditorKind) {
+        let Some(fallback) = self.active_area() else {
+            return;
+        };
+        let shown = self.with_ws(|w, _| {
+            w.leaves()
+                .iter()
+                .any(|&(id, e)| e == kind && Self::is_visible(w, id))
+        });
+        if shown {
+            return;
+        }
+        if let Some(area) = self.edit(None, |w, ids| w.reveal_editor(kind, fallback, ids)) {
+            self.inner.active.set(Some(area));
+        }
+    }
+
     /// Puts `ws` (the current workspace if `None`) back to its default
     /// layout, closing its floating windows.
     pub fn reset_workspace(&self, ws: Option<Workspace>) {

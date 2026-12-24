@@ -578,6 +578,21 @@ fn install_actions(window: &gtk::ApplicationWindow, areas: &Areas, palette: &Pal
         ));
         window.add_action(&action);
     };
+    // "Reveal in Dependency Graph": bring a graph to front (or open one)
+    // and glide it to the node once it is on screen.
+    let reveal = gio::SimpleAction::new("reveal-in-graph", Some(glib::VariantTy::UINT64));
+    reveal.connect_activate(glib::clone!(
+        #[strong]
+        areas,
+        move |_, param| {
+            let Some(id) = param.and_then(|p| p.get::<u64>()).map(viscas_scene::NodeId) else {
+                return;
+            };
+            areas.reveal_editor(crate::layout::EditorKind::DependencyGraph);
+            crate::editors::dep_graph::go_to_when_shown(id);
+        }
+    ));
+    window.add_action(&reveal);
     simple("float-area", |a| a.tear_off(None));
     simple("layout-undo", Areas::undo_layout);
     simple("layout-redo", Areas::redo_layout);

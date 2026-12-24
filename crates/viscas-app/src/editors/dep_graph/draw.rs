@@ -2,6 +2,7 @@
 //! boxes, patch cables, drag feedback and the minimap. Everything off
 //! screen is culled; text is skipped where it would be unreadable.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
@@ -41,6 +42,10 @@ pub struct Palette {
     pub danger: Color,
 }
 
+/// A cable being re-pointed: its drawn wire (if still on screen), the
+/// free end (world) and the box it would plug into.
+pub type Repoint = (Option<usize>, (f64, f64), Option<usize>);
+
 /// One frame's input.
 pub struct Frame<'a> {
     pub model: &'a GraphModel,
@@ -51,6 +56,7 @@ pub struct Frame<'a> {
     pub size: (f64, f64),
     pub colors: Palette,
     pub font: &'a pango::FontDescription,
+    pub texts: &'a TextCache,
     pub selected: &'a HashSet<NodeId>,
     pub highlight: &'a Highlight,
     /// Flow animation phase while hovering (moving dashes on lit cables).
@@ -61,7 +67,7 @@ pub struct Frame<'a> {
     /// Box selection rectangle (screen).
     pub drag_box: Option<Rect>,
     /// Cable being re-pointed: hidden wire, free end (world), drop target.
-    pub repoint: Option<(usize, (f64, f64), Option<usize>)>,
+    pub repoint: Option<Repoint>,
     pub minimap: bool,
     pub empty_capsule_text: &'a str,
 }
@@ -106,12 +112,77 @@ fn rounded(cr: &cairo::Context, r: &Rect, radius: f64) {
     cr.close_path();
 }
 
+/// Shaped text lines, kept between frames: a redraw that only moves the
+/// camera a little, or animates the hover flow, reuses every layout. Keyed
+/// by text, size (quarter pixels), width (pixels) and weight; cleared when
+/// box texts or fonts change, and when it grows large (zooming makes new
+/// sizes every frame).
+#[derive(Default)]
+pub struct TextCache {
+    context: RefCell<Option<pango::Context>>,
+    layouts: RefCell<HashMap<(String, u32, u32, bool), pango::Layout>>,
+}
+
+const TEXT_CACHE_MAX: usize = 4000;
+
+impl TextCache {
+    pub fn clear(&self) {
+        self.layouts.borrow_mut().clear();
+    }
+
+    /// Binds the cache to this frame's cairo context (font options,
+    /// resolution); layouts re-shape only if those changed.
+    fn begin(&self, cr: &cairo::Context) {
+        let mut ctx = self.context.borrow_mut();
+        match ctx.as_ref() {
+            Some(c) => pangocairo::functions::update_context(cr, c),
+            None => *ctx = Some(pangocairo::functions::create_context(cr)),
+        }
+        if self.layouts.borrow().len() > TEXT_CACHE_MAX {
+            self.clear();
+        }
+    }
+
+    fn layout(
+        &self,
+        font: &pango::FontDescription,
+        s: &str,
+        width: f64,
+        px: f64,
+        bold: bool,
+    ) -> Option<pango::Layout> {
+        let key = (
+            s.to_owned(),
+            (px * 4.0).round() as u32,
+            width.round() as u32,
+            bold,
+        );
+        if let Some(l) = self.layouts.borrow().get(&key) {
+            return Some(l.clone());
+        }
+        let layout = pango::Layout::new(self.context.borrow().as_ref()?);
+        let mut f = font.clone();
+        f.set_absolute_size(f64::from(key.1) / 4.0 * f64::from(pango::SCALE));
+        f.set_weight(if bold {
+            pango::Weight::Bold
+        } else {
+            pango::Weight::Normal
+        });
+        layout.set_font_description(Some(&f));
+        layout.set_width(key.2 as i32 * pango::SCALE);
+        layout.set_ellipsize(pango::EllipsizeMode::End);
+        layout.set_text(s);
+        self.layouts.borrow_mut().insert(key, layout.clone());
+        Some(layout)
+    }
+}
+
 /// Draws one line of text at `(x, y)` (top-left), ellipsized to `width`
 /// pixels. Returns the text width.
 #[allow(clippy::too_many_arguments, reason = "a drawing primitive")]
 fn text(
     cr: &cairo::Context,
-    layout: &pango::Layout,
+    texts: &TextCache,
     font: &pango::FontDescription,
     s: &str,
     (x, y): (f64, f64),
@@ -122,19 +193,11 @@ fn text(
     if width < 4.0 || px < 3.0 {
         return 0.0;
     }
-    let mut f = font.clone();
-    f.set_absolute_size(px * f64::from(pango::SCALE));
-    f.set_weight(if bold {
-        pango::Weight::Bold
-    } else {
-        pango::Weight::Normal
-    });
-    layout.set_font_description(Some(&f));
-    layout.set_width((width * f64::from(pango::SCALE)) as i32);
-    layout.set_ellipsize(pango::EllipsizeMode::End);
-    layout.set_text(s);
+    let Some(layout) = texts.layout(font, s, width, px, bold) else {
+        return 0.0;
+    };
     cr.move_to(x, y);
-    pangocairo::functions::show_layout(cr, layout);
+    pangocairo::functions::show_layout(cr, &layout);
     // Leave no current point behind: the next arc would draw a line
     // from it.
     cr.new_path();
@@ -147,26 +210,27 @@ pub fn draw(cr: &cairo::Context, f: &Frame<'_>) {
     let _ = cr.paint();
     draw_grid(cr, f);
 
-    let layout = pangocairo::functions::create_layout(cr);
+    f.texts.begin(cr);
+    let layout = f.texts;
     let view = Rect::new(0.0, 0.0, f.size.0, f.size.1).inflate(8.0);
 
     // 1. Open capsule bodies (parents first, so nested ones sit on top).
     for (i, it) in f.model.items.iter().enumerate() {
         if f.vis.open[i] && f.screen(&it.rect).intersects(&view) {
-            draw_capsule(cr, &layout, f, i, true);
+            draw_capsule(cr, layout, f, i, true);
         }
     }
     // 2. Cables, under the boxes.
-    draw_wires(cr, &layout, f);
+    draw_wires(cr, layout, f);
     // 3. Boxes and closed capsules.
     for (i, it) in f.model.items.iter().enumerate() {
         if !f.vis.shown[i] || f.vis.open[i] || !f.screen(&it.rect).intersects(&view) {
             continue;
         }
         if it.is_capsule() {
-            draw_capsule(cr, &layout, f, i, false);
+            draw_capsule(cr, layout, f, i, false);
         } else {
-            draw_node(cr, &layout, f, i);
+            draw_node(cr, layout, f, i);
         }
     }
     // 4. Interaction feedback.
@@ -263,7 +327,7 @@ fn dot_color(f: &Frame<'_>, d: &Dot) -> Color {
     }
 }
 
-fn draw_node(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: usize) {
+fn draw_node(cr: &cairo::Context, layout: &TextCache, f: &Frame<'_>, i: usize) {
     let it = &f.model.items[i];
     let g = &f.colors.graph;
     let r = f.screen(&it.rect);
@@ -321,7 +385,7 @@ fn draw_node(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: usiz
             &n.title,
             (r.x + 36.0 * sc, r.y + 8.0 * sc),
             r.w - 58.0 * sc,
-            12.5 * sc,
+            13.5 * sc,
             true,
         );
         if let Some(d) = &n.detail {
@@ -338,7 +402,7 @@ fn draw_node(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: usiz
                 d,
                 (r.x + 36.0 * sc, r.y + 31.0 * sc),
                 r.w - 46.0 * sc,
-                11.0 * sc,
+                12.0 * sc,
                 false,
             );
         }
@@ -357,7 +421,7 @@ fn draw_node(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: usiz
     draw_ports(cr, f, i, dim);
 }
 
-fn draw_capsule(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: usize, open: bool) {
+fn draw_capsule(cr: &cairo::Context, layout: &TextCache, f: &Frame<'_>, i: usize, open: bool) {
     let it = &f.model.items[i];
     let g = &f.colors.graph;
     let r = f.screen(&it.rect);
@@ -464,7 +528,7 @@ fn draw_capsule(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>, i: u
 #[allow(clippy::too_many_arguments, reason = "drawing helper")]
 fn draw_summary(
     cr: &cairo::Context,
-    layout: &pango::Layout,
+    layout: &TextCache,
     f: &Frame<'_>,
     i: usize,
     r: &Rect,
@@ -522,10 +586,10 @@ fn lit_color(f: &Frame<'_>, w: &Wire) -> Color {
     if into_focus { g.upstream } else { g.downstream }
 }
 
-fn draw_wires(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>) {
+fn draw_wires(cr: &cairo::Context, layout: &TextCache, f: &Frame<'_>) {
     let g = &f.colors.graph;
     let vis_world = f.cam.visible(f.size).inflate(40.0 / f.cam.zoom);
-    let hidden = f.repoint.map(|(w, _, _)| w);
+    let hidden = f.repoint.and_then(|(w, _, _)| w);
     // Dark cables first, lit ones on top.
     let mut order: Vec<(bool, usize)> = f
         .wires
@@ -606,12 +670,12 @@ fn draw_wires(cr: &cairo::Context, layout: &pango::Layout, f: &Frame<'_>) {
             );
         }
     }
-    if let Some((wi, end, _)) = f.repoint {
+    if let Some((Some(wi), end, _)) = f.repoint
+        && let Some(w) = f.wires.get(wi)
+        && let Some(b) = f.model.items.get(w.to)
+    {
         // The grabbed cable follows the pointer from its dependent's end.
-        let w = &f.wires[wi];
-        let c = w.cable(f.model);
-        let b = &f.model.items[w.to];
-        let loose = Cable::between(end, c.p3, b.scale);
+        let loose = Cable::between(end, b.in_port(), b.scale);
         cable_path(cr, f, &loose);
         set(cr, g.port_active);
         cr.set_line_width(2.4);

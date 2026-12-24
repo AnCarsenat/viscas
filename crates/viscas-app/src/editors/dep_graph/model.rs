@@ -523,21 +523,26 @@ pub struct Wire {
 impl Wire {
     pub fn cable(&self, model: &GraphModel) -> Cable {
         let (a, b) = (&model.items[self.from], &model.items[self.to]);
-        let (out, inp) = match self.kind {
-            EdgeKind::Reads => (a.out_port(), b.in_port()),
-            // The action (`to` in scene terms is the dependent) writes the
-            // target: drawn from the writer's output to the target's input.
-            EdgeKind::Writes => (b.out_port(), a.in_port()),
+        // Signal flows from `src` to `dst`: the input feeds its reader, an
+        // action (the dependent in scene terms) writes its target.
+        let (src, dst) = match self.kind {
+            EdgeKind::Reads => (a, b),
+            EdgeKind::Writes => (b, a),
         };
-        Cable::between(out, inp, a.scale.min(b.scale))
+        route(src, dst)
     }
+}
 
-    /// The single scene edge, when the cable stands for exactly one.
-    pub fn single(&self) -> Option<(NodeId, NodeId)> {
-        match self.edges.as_slice() {
-            [e] => Some(*e),
-            _ => None,
-        }
+/// The cable from `src` to `dst`: right side to left side when `dst` lies
+/// to the right; when it lies entirely to the left (a write back to an
+/// input, a box dragged backwards) it leaves `src` on the left and enters
+/// `dst` on the right, so it never curls around either box.
+pub fn route(src: &Item, dst: &Item) -> Cable {
+    let unit = src.scale.min(dst.scale);
+    if dst.rect.right() <= src.rect.x {
+        Cable::backward(src.in_port(), dst.out_port(), unit)
+    } else {
+        Cable::between(src.out_port(), dst.in_port(), unit)
     }
 }
 
@@ -651,7 +656,11 @@ pub fn drag_roots(model: &GraphModel, ids: &[NodeId]) -> Vec<usize> {
 
 /// Current positions of every box sharing a capsule with one of `ids`
 /// (the boxes a drag of `ids` must hold still).
-pub fn pin_siblings(model: &GraphModel, ids: &[NodeId]) -> Vec<(NodeId, (f64, f64))> {
+pub fn pin_siblings(
+    model: &GraphModel,
+    ids: &[NodeId],
+    locked: &HashSet<NodeId>,
+) -> Vec<(NodeId, (f64, f64))> {
     let mut frames: Vec<Option<usize>> = Vec::new();
     for id in ids {
         if let Some(&i) = model.index.get(id) {
@@ -668,7 +677,19 @@ pub fn pin_siblings(model: &GraphModel, ids: &[NodeId]) -> Vec<(NodeId, (f64, f6
             None => model.roots.as_slice(),
         })
         .map(|&c| (model.items[c].id, model.items[c].local))
+        .filter(|(id, _)| !locked.contains(id))
         .collect()
+}
+
+/// Whether a cable may be plugged from `source` into `dependent`: not
+/// the node itself, nor its capsule or anything inside it.
+pub fn can_feed(model: &GraphModel, source: NodeId, dependent: NodeId) -> bool {
+    match (model.index.get(&source), model.index.get(&dependent)) {
+        (Some(&s), Some(&d)) => {
+            !model.is_ancestor_or_self(s, d) && !model.is_ancestor_or_self(d, s)
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -709,14 +730,6 @@ pub fn focus_rect(model: &GraphModel, i: usize, enter: bool) -> Rect {
             let m = it.rect.w.max(it.rect.h) * 0.6;
             it.rect.inflate(m)
         }
-    }
-}
-
-/// Every node in the subtree of `frame` (all nodes for `None`).
-pub fn subtree(scene: &Scene, frame: Option<NodeId>) -> Vec<NodeId> {
-    match frame {
-        Some(id) => scene.descendants(id),
-        None => scene.dfs_ids(),
     }
 }
 
@@ -906,7 +919,7 @@ mod tests {
         assert!(pairs.contains(&(idx(c), idx(d))));
         assert!(pairs.contains(&(idx(b), idx(c))));
         assert!(pairs.contains(&(idx(d), idx(p))));
-        assert!(ws.iter().all(|w| w.single().is_some()));
+        assert!(ws.iter().all(|w| w.edges.len() == 1));
     }
 
     #[test]
@@ -996,7 +1009,7 @@ mod tests {
         assert!(s.redo());
         assert_eq!(
             {
-                let all = subtree(&s, None);
+                let all = s.dfs_ids();
                 clear_positions(&mut s, &all)
             }
             .unwrap(),
@@ -1006,7 +1019,7 @@ mod tests {
         assert_eq!(s.undo_label(), Some("Re-layout graph"));
         assert_eq!(
             {
-                let all = subtree(&s, None);
+                let all = s.dfs_ids();
                 clear_positions(&mut s, &all)
             }
             .unwrap(),
@@ -1053,7 +1066,7 @@ mod tests {
     fn dragging_one_box_keeps_its_siblings_still() {
         let (s, [a, b, f, c, d, p]) = sample();
         let m = GraphModel::of(&s, &Overrides::default());
-        let mut pins = pin_siblings(&m, &[b]);
+        let mut pins = pin_siblings(&m, &[b], &HashSet::new());
         pins.sort_by_key(|x| x.0);
         let mut want: Vec<(NodeId, (f64, f64))> = [a, b, f, p]
             .iter()
@@ -1068,7 +1081,66 @@ mod tests {
         for id in [a, f, p, c, d] {
             assert_eq!(moved.item(id).unwrap().rect, m.item(id).unwrap().rect);
         }
-        assert_eq!(pin_siblings(&m, &[c]).len(), 2, "c's capsule only");
+        assert_eq!(
+            pin_siblings(&m, &[c], &HashSet::new()).len(),
+            2,
+            "c's capsule only"
+        );
+        let locked = HashSet::from([a]);
+        assert!(
+            !pin_siblings(&m, &[b], &locked).iter().any(|x| x.0 == a),
+            "locked siblings are not stored"
+        );
+    }
+
+    #[test]
+    fn backward_cables_use_the_facing_ports() {
+        let (s, [a, _, _, _, _, _]) = sample();
+        let act = {
+            let mut s = s;
+            let id = s
+                .add(None, viscas_scene::NodeContent::action("a -> a + 1"))
+                .unwrap();
+            (s, id)
+        };
+        let (s, act) = act;
+        let m = GraphModel::of(&s, &Overrides::default());
+        let ws = wires(&m, &Visibility::at(&m, 1.0));
+        let w = ws
+            .iter()
+            .find(|w| w.kind == EdgeKind::Writes)
+            .expect("write cable");
+        let (ia, iact) = (m.item(a).unwrap(), m.item(act).unwrap());
+        assert!(
+            iact.rect.x > ia.rect.right(),
+            "the action is laid out after a"
+        );
+        let c = w.cable(&m);
+        // Leaves the action on its left, enters `a` on its right.
+        assert_eq!(c.p0, iact.in_port());
+        assert_eq!(c.p3, ia.out_port());
+        assert!(
+            c.p1.0 < c.p0.0 && c.p2.0 > c.p3.0,
+            "handles face each other"
+        );
+        let b = c.bounds();
+        assert!(b.x >= ia.rect.right() - 1e-9 && b.right() <= iact.rect.x + 1e-9);
+        // Forward reads keep right-to-left ports.
+        let r = ws.iter().find(|w| w.kind == EdgeKind::Reads).unwrap();
+        let c = r.cable(&m);
+        assert_eq!(c.p0, m.items[r.from].out_port());
+    }
+
+    #[test]
+    fn cables_never_feed_a_node_from_itself_or_its_capsule() {
+        let (s, [a, b, f, c, d, _]) = sample();
+        let m = GraphModel::of(&s, &Overrides::default());
+        assert!(can_feed(&m, a, b));
+        assert!(!can_feed(&m, b, b), "itself");
+        assert!(!can_feed(&m, f, c), "its capsule");
+        assert!(!can_feed(&m, c, f), "a capsule from its contents");
+        assert!(can_feed(&m, c, d));
+        assert!(!can_feed(&m, NodeId(999), d));
     }
 
     #[test]

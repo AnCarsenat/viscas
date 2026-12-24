@@ -267,6 +267,21 @@ impl Cable {
         }
     }
 
+    /// A cable going right to left: it leaves `out` heading left and
+    /// enters `inp` from the right (the two boxes face each other).
+    pub fn backward(out: (f64, f64), inp: (f64, f64), unit: f64) -> Cable {
+        let dx = out.0 - inp.0;
+        let dist = (dx * dx + (inp.1 - out.1).powi(2)).sqrt();
+        let reach = (dx.abs() * 0.5).max(24.0 * unit);
+        let sag = (dist * 0.12).min(40.0 * unit);
+        Cable {
+            p0: out,
+            p1: (out.0 - reach, out.1 + sag),
+            p2: (inp.0 + reach, inp.1 + sag),
+            p3: inp,
+        }
+    }
+
     pub fn point(&self, t: f64) -> (f64, f64) {
         let u = 1.0 - t;
         let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);

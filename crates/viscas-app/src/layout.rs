@@ -385,7 +385,6 @@ impl Tabs {
     }
 
     /// Inserts `tab` at `index` (end if `None` or past the end) and shows it.
-    #[cfg(test)]
     pub fn insert(&mut self, tab: Tab, index: Option<usize>) {
         let i = index.unwrap_or(self.list.len()).min(self.list.len());
         self.list.insert(i, tab);
@@ -942,7 +941,6 @@ impl Layout {
     }
 
     /// Adds `tab` to area `id` at `index` (end if `None`) and shows it.
-    #[cfg(test)]
     pub fn add_tab(&mut self, id: AreaId, tab: Tab, index: Option<usize>) -> bool {
         if self.area_of_tab(tab.id).is_some() {
             return false;

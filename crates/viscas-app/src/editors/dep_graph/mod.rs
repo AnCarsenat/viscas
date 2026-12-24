@@ -28,7 +28,7 @@ use viscas_scene::{Change, KindTag, NodeId, NodeKind, SceneEvent};
 
 use self::draw::{Frame, NodeInfo, Palette};
 use self::geom::{Camera, Flight, Rect};
-use self::model::{GraphModel, Highlight, Overrides, Visibility, Wire};
+use self::model::{GraphModel, Highlight, Overrides, Visibility};
 use crate::ctx::AppCtx;
 use crate::doc::{DocEvent, Subscription};
 use crate::editors::scene_tree::model as tree_model;
@@ -44,12 +44,19 @@ const WHEEL_ZOOM: f64 = 1.18;
 const WIRE_TOLERANCE: f64 = 6.0;
 /// Margin around framed content, in screen pixels.
 const FRAME_MARGIN: f64 = 36.0;
+/// Zoom limits when framing everything and when gliding to a target.
+const HOME_MAX_ZOOM: f64 = 1.5;
+const GOTO_MAX_ZOOM: f64 = 20.0;
+/// Frame interval of the hover flow animation (~20 fps), in µs.
+const FLOW_FRAME_US: i64 = 50_000;
 
-/// What a press landed on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What a press landed on. Nodes, not item indices: the model may be
+/// rebuilt between a press and the drag it starts.
+#[derive(Clone, Debug, PartialEq)]
 enum Target {
-    Item(usize),
-    Wire(usize),
+    Item(NodeId),
+    /// A cable: the scene edges `(dependent, input)` it stands for.
+    Wire(Vec<(NodeId, NodeId)>),
     Empty,
     Minimap,
 }
@@ -75,10 +82,9 @@ enum Drag {
         cur: (f64, f64),
         additive: bool,
     },
-    /// Re-pointing: the wire, its scene edge `(dependent, input)`, the free
-    /// end (world).
+    /// Re-pointing the scene edge `(dependent, input)`; `end` is the free
+    /// end (world). The drawn cable is looked up by edge every frame.
     Cable {
-        wire: usize,
         edge: (NodeId, NodeId),
         end: (f64, f64),
     },
@@ -92,10 +98,15 @@ enum Drag {
 struct State {
     cam: Camera,
     size: (f64, f64),
-    /// The camera was placed for the current document.
-    framed: bool,
+    /// The camera follows the content (frames everything) until the user
+    /// moves it; `homed` is what it was last framed for.
+    auto_cam: bool,
+    homed: Option<(Rect, (f64, f64))>,
+    /// A node to glide to once the canvas has a size.
+    pending_goto: Option<NodeId>,
     model: GraphModel,
-    model_dirty: bool,
+    /// Placement (box geometry) is out of date.
+    placement_dirty: bool,
     over: Overrides,
     info: HashMap<NodeId, NodeInfo>,
     info_dirty: bool,
@@ -103,16 +114,19 @@ struct State {
     highlight_dirty: bool,
     search: String,
     matches: Option<HashSet<NodeId>>,
+    search_dirty: bool,
     minimap: bool,
     flight: Option<Flight>,
     drag: Drag,
     pointer: Option<(f64, f64)>,
-    hover_item: Option<usize>,
-    hover_wire: Option<usize>,
+    hover_item: Option<NodeId>,
+    /// First scene edge of the hovered cable.
+    hover_wire: Option<(NodeId, NodeId)>,
     /// The hover we published to the shared model (cleared on leave).
     published_hover: Option<NodeId>,
     flow_phase: f64,
     last_tick: Option<i64>,
+    last_flow_draw: Option<i64>,
     /// Capsule path shown in the breadcrumb.
     crumbs: Vec<NodeId>,
     pinch_start: f64,
@@ -131,6 +145,7 @@ struct Inner {
     header: RefCell<Vec<gtk::Widget>>,
     search_entry: RefCell<Option<gtk::SearchEntry>>,
     state: RefCell<State>,
+    texts: draw::TextCache,
     tick: RefCell<Option<gtk::TickCallbackId>>,
     sub: RefCell<Option<Subscription>>,
 }
@@ -149,6 +164,19 @@ impl Drop for Inner {
 thread_local! {
     /// Every graph editor, newest last.
     static INSTANCES: RefCell<Vec<Weak<Inner>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Glides the graph editor to `id` as soon as one is on screen (it may be
+/// created by the next layout rebuild); gives up after about a second.
+pub fn go_to_when_shown(id: NodeId) {
+    fn attempt(id: NodeId, left: u32) {
+        if let Some(g) = active() {
+            g.go_to(id);
+        } else if left > 0 {
+            glib::timeout_add_local_once(Duration::from_millis(40), move || attempt(id, left - 1));
+        }
+    }
+    attempt(id, 25);
 }
 
 /// The newest dependency graph editor on screen.
@@ -228,12 +256,15 @@ impl DepGraph {
                 header: RefCell::default(),
                 search_entry: RefCell::default(),
                 state: RefCell::new(State {
-                    model_dirty: true,
+                    auto_cam: true,
+                    placement_dirty: true,
                     info_dirty: true,
                     highlight_dirty: true,
+                    search_dirty: true,
                     minimap: true,
                     ..State::default()
                 }),
+                texts: draw::TextCache::default(),
                 tick: RefCell::default(),
                 sub: RefCell::default(),
             }),
@@ -282,34 +313,43 @@ impl DepGraph {
     // Model upkeep
     // ------------------------------------------------------------------
 
-    /// Rebuilds whatever is out of date: placement, box texts, tint.
+    /// Rebuilds whatever is out of date: placement, box texts, search
+    /// matches, tint. Each has its own flag, so a drag re-places boxes
+    /// without re-formatting every value.
     fn refresh(&self) {
         let mut st = self.inner.state.borrow_mut();
         let st = &mut *st;
-        if !(st.model_dirty || st.info_dirty || st.highlight_dirty) {
-            return;
-        }
         let sel = self.ctx().selection();
         let focus = sel.hovered().or_else(|| sel.selected().last().copied());
+        let stale_tint = st.highlight_dirty || st.highlight.focus != focus;
+        if !(st.placement_dirty || st.info_dirty || st.search_dirty || stale_tint) {
+            return;
+        }
         let query = st.search.clone();
+        let mut texts_changed = false;
         self.ctx().engine().with(|e| {
             let scene = e.scene();
-            if st.model_dirty {
+            if st.placement_dirty {
                 st.model = GraphModel::of(scene, &st.over);
-                st.matches = model::search(scene, &query);
-                st.hover_item = None;
-                st.hover_wire = None;
             }
-            if st.model_dirty || st.info_dirty {
+            if st.info_dirty {
                 st.info = node_infos(e, &st.model);
+                texts_changed = true;
             }
-            if st.model_dirty || st.highlight_dirty || st.highlight.focus != focus {
+            if st.search_dirty {
+                st.matches = model::search(scene, &query);
+            }
+            if stale_tint {
                 st.highlight = Highlight::of(scene, focus);
             }
         });
-        st.model_dirty = false;
+        st.placement_dirty = false;
         st.info_dirty = false;
+        st.search_dirty = false;
         st.highlight_dirty = false;
+        if texts_changed {
+            self.inner.texts.clear();
+        }
     }
 
     fn visibility(st: &State) -> Visibility {
@@ -335,8 +375,18 @@ impl DepGraph {
         {
             let mut st = self.inner.state.borrow_mut();
             st.size = (w, h);
-            if !st.framed {
-                st.framed = true;
+            if let Some(id) = st.pending_goto.take()
+                && let Some(&i) = st.model.index.get(&id)
+            {
+                let r = model::focus_rect(&st.model, i, st.model.items[i].is_capsule());
+                st.cam = Camera::framing(&r, (w, h), FRAME_MARGIN, GOTO_MAX_ZOOM);
+                st.auto_cam = false;
+            }
+            // Until the user takes the camera, keep everything framed: on
+            // first show, after a resize and as nodes arrive.
+            let key = st.model.bounds().map(|b| (b, (w, h)));
+            if st.auto_cam && key.is_some() && st.homed != key {
+                st.homed = key;
                 st.cam = home_camera(&st.model, (w, h));
             }
         }
@@ -351,19 +401,20 @@ impl DepGraph {
         };
         let font = area.pango_context().font_description().unwrap_or_default();
         let selected: HashSet<NodeId> = self.ctx().selection().selected().into_iter().collect();
-        let hovering = self.ctx().selection().hovered().is_some();
         let st = self.inner.state.borrow();
+        let flowing = self.flow_active(&st);
         let vis = Self::visibility(&st);
         let wires = model::wires(&st.model, &vis);
+        let wire_of = |edge: (NodeId, NodeId)| wires.iter().position(|w| w.edges.contains(&edge));
         let drag_box = match st.drag {
             Drag::Box { start, cur, .. } => Some(Rect::from_corners(start, cur)),
             _ => None,
         };
         let repoint = match st.drag {
-            Drag::Cable { wire, end, .. } => {
-                let target =
-                    model::hit(&st.model, &vis, end).filter(|&t| t != wire_to(&wires, wire));
-                Some((wire, end, target))
+            Drag::Cable { edge, end } => {
+                let target = model::hit(&st.model, &vis, end)
+                    .filter(|&t| model::can_feed(&st.model, st.model.items[t].id, edge.0));
+                Some((wire_of(edge), end, target))
             }
             _ => None,
         };
@@ -376,12 +427,15 @@ impl DepGraph {
             size: (w, h),
             colors,
             font: &font,
+            texts: &self.inner.texts,
             selected: &selected,
             highlight: &st.highlight,
-            flow: hovering.then_some(st.flow_phase),
+            flow: flowing.then_some(st.flow_phase),
             matches: st.matches.as_ref(),
-            hover_item: st.hover_item,
-            hover_wire: st.hover_wire,
+            hover_item: st
+                .hover_item
+                .and_then(|id| st.model.index.get(&id).copied()),
+            hover_wire: st.hover_wire.and_then(wire_of),
             drag_box,
             repoint,
             minimap: st.minimap && !st.model.items.is_empty(),
@@ -410,10 +464,20 @@ impl DepGraph {
         self.refresh_crumbs();
     }
 
+    /// The user takes the camera: it stops following the content, and a
+    /// box or cable drag ends (its screen-to-world scale would change).
+    fn take_camera(&self) {
+        self.cancel_geometry_drag();
+        let mut st = self.inner.state.borrow_mut();
+        st.auto_cam = false;
+        st.flight = None;
+    }
+
     /// Glides the camera to show `r` (world).
     fn fly_to(&self, r: Rect, max_zoom: f64) {
         let start = self.now();
         let animate = animations();
+        self.take_camera();
         {
             let mut st = self.inner.state.borrow_mut();
             let size = st.size;
@@ -436,7 +500,7 @@ impl DepGraph {
         self.refresh();
         let bounds = self.inner.state.borrow().model.bounds();
         if let Some(b) = bounds {
-            self.fly_to(b, 1.25);
+            self.fly_to(b, HOME_MAX_ZOOM);
         }
     }
 
@@ -462,7 +526,13 @@ impl DepGraph {
     }
 
     /// Glides to node `id` (inside capsules too). Capsules are entered.
+    /// Before the first draw the target is remembered and framed then.
     pub fn go_to(&self, id: NodeId) {
+        if self.inner.state.borrow().size.0 <= 0.0 {
+            self.inner.state.borrow_mut().pending_goto = Some(id);
+            self.redraw();
+            return;
+        }
         self.refresh();
         let target = {
             let st = self.inner.state.borrow();
@@ -472,7 +542,7 @@ impl DepGraph {
                 .map(|&i| model::focus_rect(&st.model, i, st.model.items[i].is_capsule()))
         };
         if let Some(r) = target {
-            self.fly_to(r, 20.0);
+            self.fly_to(r, GOTO_MAX_ZOOM);
         }
     }
 
@@ -525,20 +595,37 @@ impl DepGraph {
         *self.inner.tick.borrow_mut() = Some(id);
     }
 
-    /// One animation frame: flight and cable flow. Returns whether to
-    /// keep ticking.
+    /// Whether the hover flow animates: the hovered node is in this graph
+    /// and some cable is lit for it.
+    fn flow_active(&self, st: &State) -> bool {
+        let hovered = self.ctx().selection().hovered();
+        animations()
+            && hovered.is_some()
+            && st.highlight.focus == hovered
+            && (!st.highlight.up.is_empty() || !st.highlight.down.is_empty())
+    }
+
+    /// One animation frame: flight and cable flow (redrawn at ~20 fps).
+    /// Returns whether to keep ticking; idle costs nothing.
     fn on_tick(&self, micros: i64) -> bool {
         let now = micros as f64 / 1e6;
-        let hovering = self.ctx().selection().hovered().is_some();
-        let animate = animations();
-        let (flying, moved) = {
+        self.refresh();
+        let flowing = self.flow_active(&self.inner.state.borrow());
+        let (flying, moved, flow_frame) = {
             let mut st = self.inner.state.borrow_mut();
             let dt = st
                 .last_tick
                 .map_or(0.0, |t| ((micros - t) as f64 / 1e6).clamp(0.0, 0.1));
             st.last_tick = Some(micros);
-            if hovering && animate {
+            if flowing {
                 st.flow_phase = (st.flow_phase + dt) % 1000.0;
+            }
+            let flow_frame = flowing
+                && st
+                    .last_flow_draw
+                    .is_none_or(|t| micros - t >= FLOW_FRAME_US);
+            if flow_frame {
+                st.last_flow_draw = Some(micros);
             }
             match st.flight {
                 Some(f) => {
@@ -547,20 +634,22 @@ impl DepGraph {
                     if done {
                         st.flight = None;
                     }
-                    (!done, true)
+                    (!done, true, flow_frame)
                 }
-                None => (false, false),
+                None => (false, false, flow_frame),
             }
         };
         if moved {
             self.camera_moved();
-        } else if hovering {
+        } else if flow_frame {
             self.redraw();
         }
-        let keep = flying || (hovering && animate);
+        let keep = flying || flowing;
         if !keep {
             self.inner.tick.borrow_mut().take();
-            self.inner.state.borrow_mut().last_tick = None;
+            let mut st = self.inner.state.borrow_mut();
+            st.last_tick = None;
+            st.last_flow_draw = None;
         }
         keep
     }
@@ -692,9 +781,8 @@ impl DepGraph {
         let weak = self.downgrade();
         pan.connect_drag_begin(move |_, x, y| {
             Self::with_weak(&weak, |g| {
-                let mut st = g.inner.state.borrow_mut();
-                st.flight = None;
-                st.drag = Drag::Pan { last: (x, y) };
+                g.take_camera();
+                g.inner.state.borrow_mut().drag = Drag::Pan { last: (x, y) };
             });
         });
         let weak = self.downgrade();
@@ -737,6 +825,7 @@ impl DepGraph {
         let weak = self.downgrade();
         pinch.connect_begin(move |_, _| {
             Self::with_weak(&weak, |g| {
+                g.take_camera();
                 let mut st = g.inner.state.borrow_mut();
                 st.pinch_start = st.cam.zoom;
             });
@@ -768,11 +857,11 @@ impl DepGraph {
         let vis = Self::visibility(&st);
         let w = st.cam.to_world(p, st.size);
         if let Some(i) = model::hit(&st.model, &vis, w) {
-            return Target::Item(i);
+            return Target::Item(st.model.items[i].id);
         }
         let wires = model::wires(&st.model, &vis);
         match model::hit_wire(&st.model, &wires, w, WIRE_TOLERANCE / st.cam.zoom) {
-            Some(i) => Target::Wire(i),
+            Some(i) => Target::Wire(wires[i].edges.clone()),
             None => Target::Empty,
         }
     }
@@ -783,20 +872,19 @@ impl DepGraph {
             return;
         }
         let target = self.target_at(p);
-        let (item, wire) = match target {
-            Target::Item(i) => (Some(i), None),
-            Target::Wire(w) => (None, Some(w)),
+        let (item, wire) = match &target {
+            Target::Item(id) => (Some(*id), None),
+            Target::Wire(edges) => (None, edges.first().copied()),
             _ => (None, None),
         };
-        let id = {
+        let changed = {
             let mut st = self.inner.state.borrow_mut();
             let changed = st.hover_item != item || st.hover_wire != wire;
             st.hover_item = item;
             st.hover_wire = wire;
-            let id = item.map(|i| st.model.items[i].id);
-            (changed, id)
+            changed
         };
-        let (changed, id) = id;
+        let id = item;
         self.inner.area.set_cursor_from_name(Some(match target {
             Target::Item(_) => "pointer",
             Target::Wire(_) => "grab",
@@ -827,7 +915,6 @@ impl DepGraph {
     fn on_press(&self, p: (f64, f64), mods: gdk::ModifierType) {
         self.inner.area.grab_focus();
         let target = self.target_at(p);
-        self.inner.state.borrow_mut().flight = None;
         if target == Target::Minimap {
             self.minimap_jump(p);
             self.inner.state.borrow_mut().drag = Drag::Minimap;
@@ -874,7 +961,7 @@ impl DepGraph {
                 {
                     let mut st = self.inner.state.borrow_mut();
                     st.over.positions.extend(positions);
-                    st.model_dirty = true;
+                    st.placement_dirty = true;
                 }
                 self.redraw();
                 Drag::Move { start, items }
@@ -889,13 +976,13 @@ impl DepGraph {
                     additive,
                 }
             }
-            Drag::Cable { wire, edge, .. } => {
+            Drag::Cable { edge, .. } => {
                 let end = {
                     let st = self.inner.state.borrow();
                     st.cam.to_world(p, st.size)
                 };
                 self.redraw();
-                Drag::Cable { wire, edge, end }
+                Drag::Cable { edge, end }
             }
             Drag::Pan { last } => {
                 self.inner
@@ -926,8 +1013,8 @@ impl DepGraph {
         p: (f64, f64),
     ) -> Drag {
         match target {
-            Target::Item(i) => {
-                let id = self.inner.state.borrow().model.items[i].id;
+            Target::Item(id) => {
+                self.refresh();
                 let sel = self.ctx().selection();
                 if !sel.is_selected(id) {
                     self.select(vec![id]);
@@ -959,43 +1046,44 @@ impl DepGraph {
                     return Drag::None;
                 }
                 st.over.fits = st.model.fits.clone();
+                // Arranging boxes by hand: the camera stops re-framing.
+                st.auto_cam = false;
                 // Pin the siblings where they are: once one box has a
                 // stored position the automatic layout would otherwise
                 // reflow the others under the pointer. They are stored with
                 // the move, so the capsule keeps the arrangement the user saw.
-                let pinned =
-                    model::pin_siblings(&st.model, &items.iter().map(|x| x.0).collect::<Vec<_>>());
+                let all_locked: HashSet<NodeId> = self.ctx().engine().with(|e| {
+                    e.scene()
+                        .iter()
+                        .filter(|n| n.locked)
+                        .map(|n| n.id)
+                        .collect()
+                });
+                let pinned = model::pin_siblings(
+                    &st.model,
+                    &items.iter().map(|x| x.0).collect::<Vec<_>>(),
+                    &all_locked,
+                );
                 st.over.positions.extend(pinned);
                 Drag::Move { start, items }
             }
-            Target::Wire(w) => {
-                let (single, n) = {
-                    let st = self.inner.state.borrow();
-                    let vis = Self::visibility(&st);
-                    let wires = model::wires(&st.model, &vis);
-                    let wire = wires.get(w);
-                    (
-                        wire.and_then(Wire::single),
-                        wire.map_or(0, |x| x.edges.len()),
-                    )
-                };
-                match single {
-                    Some(edge) => {
-                        let end = {
-                            let st = self.inner.state.borrow();
-                            st.cam.to_world(p, st.size)
-                        };
-                        self.redraw();
-                        Drag::Cable { wire: w, edge, end }
-                    }
-                    None => {
-                        self.toast(&format!(
-                            "This cable bundles {n} references — zoom in to pick one"
-                        ));
-                        Drag::None
-                    }
+            Target::Wire(edges) => match edges.as_slice() {
+                [edge] => {
+                    let end = {
+                        let st = self.inner.state.borrow();
+                        st.cam.to_world(p, st.size)
+                    };
+                    self.redraw();
+                    Drag::Cable { edge: *edge, end }
                 }
-            }
+                _ => {
+                    self.toast(&format!(
+                        "This cable bundles {} references — zoom in to pick one",
+                        edges.len()
+                    ));
+                    Drag::None
+                }
+            },
             Target::Empty => Drag::Box {
                 start,
                 cur: p,
@@ -1030,7 +1118,7 @@ impl DepGraph {
                 self.select(ids);
                 self.redraw();
             }
-            Drag::Cable { wire, edge, end } => self.drop_cable(wire, edge, end),
+            Drag::Cable { edge, end } => self.drop_cable(edge, end),
             Drag::Pan { .. } | Drag::Minimap | Drag::None => {}
         }
     }
@@ -1040,8 +1128,7 @@ impl DepGraph {
             mods.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::CONTROL_MASK);
         let sel = self.ctx().selection();
         match target {
-            Target::Item(i) => {
-                let id = self.inner.state.borrow().model.items[i].id;
+            Target::Item(id) => {
                 if toggle {
                     let mut ids = sel.selected();
                     if let Some(k) = ids.iter().position(|&x| x == id) {
@@ -1054,18 +1141,11 @@ impl DepGraph {
                     self.select(vec![id]);
                 }
             }
-            Target::Wire(w) => {
-                // Selecting a cable selects the reading node.
-                let dep = {
-                    let st = self.inner.state.borrow();
-                    let vis = Self::visibility(&st);
-                    model::wires(&st.model, &vis)
-                        .get(w)
-                        .map(|x| st.model.items[x.to].id)
-                };
-                if let Some(d) = dep {
-                    self.select(vec![d]);
-                }
+            Target::Wire(edges) => {
+                // Selecting a cable selects the reading node(s).
+                let mut deps: Vec<NodeId> = edges.iter().map(|e| e.0).collect();
+                deps.dedup();
+                self.select(deps);
             }
             Target::Empty if !toggle => self.select(Vec::new()),
             Target::Empty | Target::Minimap => {}
@@ -1081,7 +1161,7 @@ impl DepGraph {
         let moves: Vec<(NodeId, (f64, f64))> = {
             let mut st = self.inner.state.borrow_mut();
             st.over.fits.clear();
-            st.model_dirty = true;
+            st.placement_dirty = true;
             std::mem::take(&mut st.over.positions).into_iter().collect()
         };
         if moves.is_empty() {
@@ -1109,20 +1189,29 @@ impl DepGraph {
         if matches!(drag, Drag::Move { .. }) {
             let mut st = self.inner.state.borrow_mut();
             st.over = Overrides::default();
-            st.model_dirty = true;
+            st.placement_dirty = true;
         }
         self.redraw();
         active
     }
 
-    fn drop_cable(&self, wire: usize, (dep, input): (NodeId, NodeId), end: (f64, f64)) {
+    /// Ends a box or cable drag (zooming would change its scale under the
+    /// pointer); other drags go on.
+    fn cancel_geometry_drag(&self) {
+        let geometric = matches!(
+            self.inner.state.borrow().drag,
+            Drag::Move { .. } | Drag::Cable { .. }
+        );
+        if geometric {
+            self.cancel_drag();
+        }
+    }
+
+    fn drop_cable(&self, (dep, input): (NodeId, NodeId), end: (f64, f64)) {
         let target = {
             let st = self.inner.state.borrow();
             let vis = Self::visibility(&st);
-            let wires = model::wires(&st.model, &vis);
-            model::hit(&st.model, &vis, end)
-                .filter(|&t| t != wire_to(&wires, wire))
-                .map(|t| st.model.items[t].id)
+            model::hit(&st.model, &vis, end).map(|t| st.model.items[t].id)
         };
         self.redraw();
         let Some(to) = target else {
@@ -1131,11 +1220,81 @@ impl DepGraph {
         if to == input {
             return;
         }
-        let playful = self.playful();
+        let feeds = {
+            let st = self.inner.state.borrow();
+            model::can_feed(&st.model, to, dep)
+        };
+        if !feeds {
+            let playful = self.playful();
+            self.toast(match (to == dep, playful) {
+                (true, true) => "A box can't feed itself — that's how loops start",
+                (true, false) => "A node can't read itself",
+                (false, true) => "A capsule and its contents can't feed each other",
+                (false, false) => "A node can't read its own capsule or its contents",
+            });
+            return;
+        }
         let r = self
             .ctx()
             .engine()
             .edit(|e| e.scene_mut().repoint_edge(dep, input, to));
+        match r {
+            Err(viscas_scene::SceneError::AmbiguousTarget { names, .. }) => {
+                self.ask_name(dep, input, to, &names, end);
+            }
+            r => self.report_repoint(r, dep, to),
+        }
+    }
+
+    /// The target defines several names: a small popover at the drop
+    /// point lets the user pick the one to read.
+    fn ask_name(&self, dep: NodeId, input: NodeId, to: NodeId, names: &[String], end: (f64, f64)) {
+        let at = {
+            let st = self.inner.state.borrow();
+            st.cam.to_screen(end, st.size)
+        };
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        list.append(
+            &gtk::Label::builder()
+                .label("Read which name?")
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        let popover = gtk::Popover::builder()
+            .child(&list)
+            .has_arrow(true)
+            .pointing_to(&gdk::Rectangle::new(at.0 as i32, at.1 as i32, 1, 1))
+            .build();
+        for name in names {
+            let b = gtk::Button::builder()
+                .label(name.as_str())
+                .css_classes(["flat"])
+                .build();
+            let (weak, name, pop) = (self.downgrade(), name.clone(), popover.downgrade());
+            b.connect_clicked(move |_| {
+                if let Some(p) = pop.upgrade() {
+                    p.popdown();
+                }
+                Self::with_weak(&weak, |g| {
+                    let r = g
+                        .ctx()
+                        .engine()
+                        .edit(|e| e.scene_mut().repoint_edge_as(dep, input, to, &name));
+                    g.report_repoint(r, dep, to);
+                });
+            });
+            list.append(&b);
+        }
+        popover.set_parent(&self.inner.area);
+        popover.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        popover.popup();
+    }
+
+    fn report_repoint(&self, r: Result<usize, viscas_scene::SceneError>, dep: NodeId, to: NodeId) {
+        let playful = self.playful();
         let name = |id| {
             self.ctx()
                 .engine()
@@ -1163,15 +1322,7 @@ impl DepGraph {
 
     fn on_double_click(&self, p: (f64, f64)) {
         match self.target_at(p) {
-            Target::Item(i) => {
-                let capsule = self.inner.state.borrow().model.items[i].is_capsule();
-                if capsule {
-                    self.enter(i);
-                } else {
-                    let id = self.inner.state.borrow().model.items[i].id;
-                    self.go_to(id);
-                }
-            }
+            Target::Item(id) => self.go_to(id),
             Target::Empty => {
                 self.exit();
             }
@@ -1180,9 +1331,9 @@ impl DepGraph {
     }
 
     fn on_scroll(&self, dx: f64, dy: f64, wheel: bool, mods: gdk::ModifierType) -> bool {
+        self.take_camera();
         {
             let mut st = self.inner.state.borrow_mut();
-            st.flight = None;
             let size = st.size;
             let at = st.pointer.unwrap_or((size.0 / 2.0, size.1 / 2.0));
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
@@ -1208,6 +1359,7 @@ impl DepGraph {
             let world = draw::minimap_world(&st.model, &st.cam, st.size);
             let (s, (ox, oy)) = draw::minimap_map(&world, &panel);
             st.flight = None;
+            st.auto_cam = false;
             st.cam.cx = (p.0 - ox) / s;
             st.cam.cy = (p.1 - oy) / s;
         }
@@ -1317,11 +1469,8 @@ impl DepGraph {
             chain.last().map(|&i| st.model.items[i].id)
         };
         let r = self.ctx().engine().edit(|e| {
-            let ids = model::subtree(e.scene(), frame);
-            let mut ids = ids;
-            if let Some(f) = frame {
-                ids.retain(|&id| id != f);
-            }
+            // Only this capsule's own boxes: nested capsules keep theirs.
+            let ids = e.scene().children(frame).to_vec();
             model::clear_positions(e.scene_mut(), &ids)
         });
         match r {
@@ -1495,6 +1644,7 @@ impl DepGraph {
             .connect_changed_for(self.downgrade(), |inner, _| {
                 let g = DepGraph { inner };
                 g.inner.state.borrow_mut().info_dirty = true;
+                g.inner.texts.clear();
                 g.update_empty();
                 g.redraw();
             });
@@ -1503,39 +1653,32 @@ impl DepGraph {
     fn on_doc_event(&self, ev: &DocEvent) {
         match ev {
             DocEvent::Scene(events) => {
-                let layout = events.iter().any(|e| match e {
-                    SceneEvent::NodeAdded(_)
-                    | SceneEvent::NodeRemoved(_)
-                    | SceneEvent::Moved { .. }
-                    | SceneEvent::GraphChanged { .. } => true,
-                    SceneEvent::Changed { what, .. } => {
-                        matches!(what, Change::Props | Change::Name | Change::Kind)
-                    }
-                    _ => false,
-                });
+                let d = Dirt::of(events);
+                if d == Dirt::default() {
+                    return;
+                }
                 {
                     let mut st = self.inner.state.borrow_mut();
-                    if layout {
-                        st.model_dirty = true;
-                        st.highlight_dirty = true;
-                    }
-                    st.info_dirty = true;
+                    st.placement_dirty |= d.placement;
+                    st.info_dirty |= d.info;
+                    st.search_dirty |= d.search;
+                    st.highlight_dirty |= d.tint;
                 }
-                if layout {
+                if d.placement {
                     self.update_empty();
                     self.refresh_crumbs();
-                    let query = self.inner.state.borrow().search.clone();
-                    if !query.is_empty() {
-                        self.set_search(&query);
-                    }
                 }
                 self.redraw();
             }
             DocEvent::Replaced => {
                 {
                     let mut st = self.inner.state.borrow_mut();
-                    st.framed = false;
-                    st.model_dirty = true;
+                    st.auto_cam = true;
+                    st.homed = None;
+                    st.placement_dirty = true;
+                    st.info_dirty = true;
+                    st.search_dirty = true;
+                    st.highlight_dirty = true;
                     st.flight = None;
                     st.drag = Drag::None;
                     st.over = Overrides::default();
@@ -1566,15 +1709,61 @@ fn animations() -> bool {
     gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations())
 }
 
-/// Item index the wire enters (its dependent).
-fn wire_to(wires: &[Wire], w: usize) -> usize {
-    wires.get(w).map_or(usize::MAX, |x| x.to)
+/// Which caches a batch of scene events invalidates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Dirt {
+    /// Box placement (tree, edges, stored positions, capsule shape).
+    placement: bool,
+    /// Box texts (names, values, status, colors).
+    info: bool,
+    /// Search matches (names and expressions).
+    search: bool,
+    /// Upstream / downstream tint (edges).
+    tint: bool,
+}
+
+impl Dirt {
+    fn of(events: &[SceneEvent]) -> Dirt {
+        let mut d = Dirt::default();
+        for e in events {
+            match e {
+                SceneEvent::NodeAdded(_)
+                | SceneEvent::NodeRemoved(_)
+                | SceneEvent::Moved { .. } => {
+                    d = Dirt {
+                        placement: true,
+                        info: true,
+                        search: true,
+                        tint: true,
+                    };
+                }
+                SceneEvent::GraphChanged { .. } => {
+                    // Edges order the layout; diagnostics show as dots.
+                    d.placement = true;
+                    d.info = true;
+                    d.tint = true;
+                }
+                SceneEvent::Changed { what, .. } => match what {
+                    Change::Props => d.placement = true,
+                    Change::Name | Change::Kind => {
+                        d.placement = true;
+                        d.info = true;
+                        d.search = true;
+                    }
+                    Change::Status | Change::Style => d.info = true,
+                    Change::Visible | Change::Locked => {}
+                },
+                SceneEvent::SelectionChanged | SceneEvent::HistoryChanged => {}
+            }
+        }
+        d
+    }
 }
 
 /// The camera showing everything (or the origin when empty).
 fn home_camera(model: &GraphModel, size: (f64, f64)) -> Camera {
     match model.bounds() {
-        Some(b) => Camera::framing(&b, size, FRAME_MARGIN, 1.25),
+        Some(b) => Camera::framing(&b, size, FRAME_MARGIN, HOME_MAX_ZOOM),
         None => Camera::default(),
     }
 }
@@ -1662,6 +1851,34 @@ mod tests {
     }
 
     #[test]
+    fn scene_events_invalidate_only_what_they_touch() {
+        let id = NodeId(1);
+        let moved = Dirt::of(&[SceneEvent::Changed {
+            id,
+            what: Change::Props,
+        }]);
+        assert_eq!(
+            moved,
+            Dirt {
+                placement: true,
+                ..Dirt::default()
+            },
+            "a stored position only re-places boxes"
+        );
+        let status = Dirt::of(&[SceneEvent::Changed {
+            id,
+            what: Change::Status,
+        }]);
+        assert!(status.info && !status.placement && !status.search && !status.tint);
+        assert_eq!(
+            Dirt::of(&[SceneEvent::SelectionChanged, SceneEvent::HistoryChanged]),
+            Dirt::default()
+        );
+        let added = Dirt::of(&[SceneEvent::NodeAdded(id)]);
+        assert!(added.placement && added.info && added.search && added.tint);
+    }
+
+    #[test]
     fn home_camera_frames_the_graph() {
         let mut s = viscas_scene::Scene::new();
         s.add(None, viscas_scene::NodeContent::variable("a", "1"))
@@ -1670,7 +1887,7 @@ mod tests {
         let cam = home_camera(&m, (800.0, 600.0));
         let r = cam.rect_to_screen(&m.bounds().unwrap(), (800.0, 600.0));
         assert!(Rect::new(0.0, 0.0, 800.0, 600.0).contains_rect(&r));
-        assert_eq!(cam.zoom, 1.25, "a single box is not blown up");
+        assert_eq!(cam.zoom, HOME_MAX_ZOOM, "a single box is not blown up");
         assert_eq!(
             home_camera(&GraphModel::default(), (8.0, 8.0)),
             Camera::default()
